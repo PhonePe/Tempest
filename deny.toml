@@ -28,7 +28,7 @@ allow = [
 # Existing cap-std Windows adapter, now covered by the workspace-wide audit.
 [[licenses.exceptions]]
 name = "winx"
-version = "=0.36.4"
+version = "=0.36.5"
 allow = ["Apache-2.0 WITH LLVM-exception"]
 
 [bans]
