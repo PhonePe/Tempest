@@ -2452,12 +2452,16 @@ async fn run_read_data_loop(
                 tokio::time::sleep(delay).await;
             }
 
-            let block_complete = protocol_session.as_ref().map_or_else(
-                || bytes_read < block_size,
-                |session| {
-                    session.transfer_complete(block_index, bytes_read, context.core_payload_size)
-                },
-            );
+            let block_complete =
+                protocol_session
+                    .as_ref()
+                    .map_or(bytes_read < block_size, |session| {
+                        session.transfer_complete(
+                            block_index,
+                            bytes_read,
+                            context.core_payload_size,
+                        )
+                    });
             if block_complete {
                 transfer_complete = true;
                 break;

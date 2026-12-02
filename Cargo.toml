@@ -90,7 +90,7 @@ parking_lot = "0.12"
 
 # Cryptography & Hashing
 sha2 = "0.10"
-ed25519-dalek = { version = "2", features = ["rand_core"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
 subtle = { version = "2.6", default-features = false }
 hex = "0.4"
 
