@@ -142,8 +142,12 @@ test-doc:
 bench:
 	$(CARGO) bench --bench protocol_hotpaths -- --noplot --output-format bencher
 
+# Budgets are absolute, so use a fresh Criterion home: partially restored
+# baselines (e.g. from a CI cache) make Criterion print errors that split the
+# bencher result lines.
 bench-check:
-	$(CARGO) bench --locked --bench protocol_hotpaths -- --noplot --output-format bencher > protocol-bench.txt
+	rm -rf target/criterion-budget
+	CRITERION_HOME=target/criterion-budget $(CARGO) bench --locked --bench protocol_hotpaths -- --noplot --output-format bencher > protocol-bench.txt
 	cat protocol-bench.txt
 	python3 scripts/check-benchmark-budgets.py benchmarks/protocol-budgets.json protocol-bench.txt
 
