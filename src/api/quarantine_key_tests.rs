@@ -97,6 +97,7 @@ async fn quarantine_key_warm_cache_still_denies_and_releases_pins() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         },
     );

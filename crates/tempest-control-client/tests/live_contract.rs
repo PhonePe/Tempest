@@ -5,8 +5,8 @@ use std::net::IpAddr;
 
 use tempest_control_client::{
     ConfirmDeleteRequest, ControlClient, ControlError, CutoverPolicy, DeleteBlocker, DeleteTarget,
-    DeployFile, DeployRequest, PreviewDeleteRequest, RegisterSessionRequest, RevokeSessionRequest,
-    RollbackRequest, VerifyGroupRequest, WithdrawRequest,
+    DeployFile, DeployRequest, PreviewDeleteRequest, RegisterSessionRequest, ReleaseInheritance,
+    RevokeSessionRequest, RollbackRequest, VerifyGroupRequest, WithdrawRequest,
 };
 
 const SESSION_TTL_SECONDS: u64 = 60;
@@ -39,6 +39,7 @@ async fn live_tempest_contract() {
             }],
             drain_timeout_ms: Some(1_000),
             cutover_policy: CutoverPolicy::PreserveSessions,
+            inherits: None,
         })
         .await
         .expect("deploy request and response must match the live Tempest contract");
@@ -205,6 +206,7 @@ async fn live_tempest_contract() {
             }],
             drain_timeout_ms: Some(1_000),
             cutover_policy: CutoverPolicy::PreserveSessions,
+            inherits: None,
         })
         .await
         .expect("second release must activate while preserving the pinned session");
@@ -378,4 +380,85 @@ async fn live_tempest_contract() {
             .iter()
             .all(|version| version.boot_profile != "live-contract")
     );
+
+    // Explicit inheritance: the child release names one artifact from the base,
+    // and a managed session pins both releases together.
+    let deploy = |profile: &str, group: &str, name: &str, inherits| DeployRequest {
+        boot_profile: Some(profile.into()),
+        group_id: group.into(),
+        files: vec![DeployFile {
+            name: name.into(),
+            path: artifact_path.clone(),
+        }],
+        drain_timeout_ms: Some(1_000),
+        cutover_policy: CutoverPolicy::PreserveSessions,
+        inherits,
+    };
+    let base = client
+        .deploy(&deploy("live-base", "base-release-1", "loader.efi", None))
+        .await
+        .expect("base release must activate");
+    let declaration = ReleaseInheritance {
+        from: "live-base".into(),
+        names: vec!["loader.efi".into()],
+    };
+    let child = client
+        .deploy(&deploy(
+            "live-child",
+            "child-release-1",
+            "kernel",
+            Some(declaration.clone()),
+        ))
+        .await
+        .expect("inheriting release must activate against the active base");
+    assert_eq!(child.inherits, Some(declaration));
+    assert_eq!(base.inherits, None);
+
+    let child_session = client
+        .register_session(&RegisterSessionRequest {
+            client_ip: ip,
+            trace_id: Some("live-contract-inherit".into()),
+            boot_profile: Some("live-child".into()),
+            client_mac: None,
+            serial: None,
+            ttl_seconds: Some(SESSION_TTL_SECONDS),
+            new_epoch: true,
+            require_managed: true,
+        })
+        .await
+        .expect("inheriting session must match the live Tempest contract");
+    assert_eq!(
+        child_session.manifest_digest.as_deref(),
+        Some(child.manifest_digest.as_str())
+    );
+    let base_release = child_session
+        .base_release
+        .as_ref()
+        .expect("registration must report the pinned base release");
+    assert_eq!(base_release.boot_profile, "live-base");
+    assert_eq!(base_release.group_id, base.group_id);
+    assert_eq!(base_release.version_id, base.version_id);
+    assert_eq!(base_release.manifest_digest, base.manifest_digest);
+
+    let base_withdrawal = client
+        .withdraw(&WithdrawRequest {
+            boot_profile: Some("live-base".into()),
+            group_id: base.group_id.clone(),
+            manifest_digest: Some(base.manifest_digest.clone()),
+        })
+        .await;
+    assert!(
+        matches!(&base_withdrawal, Err(ControlError::Api { status, message })
+            if status.as_u16() == 409 && message.starts_with("release inheritance:")),
+        "unexpected base withdrawal result: {base_withdrawal:?}"
+    );
+    client
+        .revoke_session(
+            ip,
+            &RevokeSessionRequest {
+                artifact_token: child_session.artifact_token,
+            },
+        )
+        .await
+        .expect("inheriting session must be revoked");
 }

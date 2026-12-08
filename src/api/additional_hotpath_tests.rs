@@ -37,6 +37,7 @@ async fn additional_hotpath_preserves_closed_audit_sequence_and_identity() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         },
     );
@@ -196,6 +197,7 @@ async fn static_native_labels_preserve_cached_get_head_range_and_drop_cleanup() 
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         },
     );

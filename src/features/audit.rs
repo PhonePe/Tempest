@@ -101,6 +101,10 @@ fn validate_audit_fields(
                     .is_some_and(|digest| digest.len() > 128)
                 || value.phase.len() > 64
                 || value.transport.len() > 16
+                || value
+                    .served_from_profile
+                    .as_ref()
+                    .is_some_and(|profile| profile.len() > 64)
         })
     {
         return Err(TempestError::Audit(
@@ -129,6 +133,7 @@ fn validate_audit_fields(
                 value.manifest_digest.as_deref(),
                 Some(value.phase.as_str()),
                 Some(value.transport.as_str()),
+                value.served_from_profile.as_deref(),
             ]
             .into_iter()
             .flatten()
@@ -165,6 +170,12 @@ pub struct DeliveryIdentity {
     pub phase: String,
     /// Stable transport label: `TFTP`, `HTTP`, or `HTTP_NATIVE`.
     pub transport: String,
+    /// Profile whose pinned release supplied the bytes, when managed. Differs
+    /// from the record's session `boot_profile` only for a name the session's
+    /// release declares in `inherits`; `group_id`/`manifest_digest` then
+    /// identify the base release that served it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_from_profile: Option<String>,
 }
 
 /// Fully owned terminal audit record queued after transfer admission reserved capacity.

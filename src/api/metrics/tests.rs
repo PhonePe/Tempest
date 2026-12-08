@@ -746,6 +746,7 @@ fn local_session_profiles_preserve_configured_capacity_and_churn() {
                         boot_epoch: 1,
                         artifact_token_hash: None,
                         pinned_boot_chain: None,
+                        pinned_base_chain: None,
                         expires_at: Instant::now() + Duration::from_secs(600),
                     },
                 );

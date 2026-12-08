@@ -892,6 +892,7 @@ fn test_active_boot_session_persists_until_expiry() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(60),
         },
     );
@@ -912,6 +913,7 @@ fn test_active_boot_session_persists_until_expiry() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() - Duration::from_secs(1),
         },
     );
@@ -935,6 +937,7 @@ fn stale_expiry_cleanup_does_not_remove_a_replacement_session() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: observed_at - Duration::from_secs(1),
         },
     );
@@ -948,6 +951,7 @@ fn stale_expiry_cleanup_does_not_remove_a_replacement_session() {
             boot_epoch: 2,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: observed_at + Duration::from_secs(60),
         },
     );
@@ -979,6 +983,7 @@ async fn stale_bearer_index_cannot_authorize_a_replacement_session() {
             boot_epoch: 2,
             artifact_token_hash: Some(replacement_token),
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(60),
         },
     );
@@ -1057,6 +1062,7 @@ fn test_session_reconciliation_preserves_entries_and_pin_counts() {
         boot_epoch: 1,
         artifact_token_hash: None,
         pinned_boot_chain: Some(pin),
+        pinned_base_chain: None,
         expires_at: Instant::now() + Duration::from_secs(60),
     };
     state.insert_boot_session(first, session(pin_a.clone()));
@@ -1409,6 +1415,7 @@ async fn tftp_client_policy_wire_exchange(is_write: bool, timeout: u8, accept: b
                 boot_epoch: 1,
                 artifact_token_hash: None,
                 pinned_boot_chain: None,
+                pinned_base_chain: None,
                 expires_at: Instant::now() + Duration::from_secs(30),
             },
         );
@@ -2009,6 +2016,7 @@ async fn test_integration_concurrent_release_delivery_and_audit() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(30),
         },
     );
@@ -2466,6 +2474,7 @@ async fn tftp_resolution_requires_managed_membership_and_default_without_session
         boot_epoch: 1,
         artifact_token_hash: None,
         pinned_boot_chain: None,
+        pinned_base_chain: None,
         expires_at: Instant::now() + Duration::from_secs(60),
     };
     state.insert_boot_session(ip, private_session());
@@ -2623,6 +2632,7 @@ async fn test_boot_session_pins_release_across_profile_cutover() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(60),
         },
     );

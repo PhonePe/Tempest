@@ -13,6 +13,7 @@ fn legacy_manifest_timestamp_keeps_digest_and_signature_valid() {
         version_id: 7,
         created_at: "2026-11-17T12:34:56.123450Z".parse().unwrap(),
         artifacts: Vec::new(),
+        inherits: None,
         manifest_digest: hex::encode(Sha256::digest(payload)),
         signature: Some(hex::encode(key.sign(payload).to_bytes())),
     };
@@ -68,6 +69,7 @@ fn unchanged_persistent_groups_reuse_metadata_and_release_maps_but_recheck_files
             .is_err()
     );
 }
+
 use std::io::Write;
 
 #[test]
@@ -1496,4 +1498,291 @@ fn test_hash_cache_invalidate_recompute() {
     let hash2 = store.content_hash(&file_path).unwrap();
 
     assert_ne!(hash1, hash2);
+}
+
+#[test]
+fn pinned_base_resolves_only_names_declared_by_the_release() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["focal-grub", "base-grub", "base-loader"] {
+        std::fs::write(dir.path().join(name), name).unwrap();
+    }
+    let store = VersionStore::new();
+    let pin = |group: &VersionGroup| BootChainPin {
+        boot_profile: group.boot_profile.clone(),
+        group_id: group.group_id.clone(),
+        version_id: group.version_id,
+        manifest_digest: group.manifest.manifest_digest.clone(),
+    };
+    let base = pin(&store
+        .atomic_switch_for_profile(
+            "base".into(),
+            "base-r1".into(),
+            vec![
+                ("grub.cfg".into(), dir.path().join("base-grub")),
+                ("loader.efi".into(), dir.path().join("base-loader")),
+                ("shim.efi".into(), dir.path().join("base-loader")),
+            ],
+        )
+        .unwrap());
+    let primary = pin(&store
+        .atomic_switch_for_profile_with_inheritance(
+            "focal".into(),
+            "focal-r1".into(),
+            vec![("grub.cfg".into(), dir.path().join("focal-grub"))],
+            Some(ReleaseInheritance::new("base", vec!["loader.efi".into()]).unwrap()),
+        )
+        .unwrap());
+
+    let resolve = |name: &str, base: Option<&BootChainPin>| {
+        let resolved =
+            store.resolve_file_for_transfer_in_boot_chains(&primary, base, name, dir.path())?;
+        let pinned = resolved.pinned_version.clone().unwrap();
+        store.unpin_version_for_profile(
+            &pinned.boot_profile,
+            &pinned.logical_name,
+            pinned.version_id,
+        );
+        Ok::<_, TempestError>((
+            resolved.path,
+            resolved.boot_chain.unwrap(),
+            pinned.boot_profile,
+        ))
+    };
+    let (path, chain, profile) = resolve("grub.cfg", Some(&base)).unwrap();
+    assert_eq!(path, dir.path().join("focal-grub"));
+    assert_eq!((chain, profile.as_str()), (primary.clone(), "focal"));
+    let (path, chain, profile) = resolve("loader.efi", Some(&base)).unwrap();
+    assert_eq!(path, dir.path().join("base-loader"));
+    assert_eq!((chain, profile.as_str()), (base.clone(), "base"));
+    // Undeclared names fail closed even when the base release provides them.
+    for name in ["missing.efi", "shim.efi"] {
+        for base in [None, Some(&base)] {
+            assert!(matches!(
+                resolve(name, base),
+                Err(TempestError::Protocol(ProtocolError::FileNotFound(_)))
+            ));
+        }
+    }
+    // A declared name needs the pinned base, and only of the declared profile.
+    assert!(matches!(
+        resolve("loader.efi", None),
+        Err(TempestError::Protocol(ProtocolError::FileNotFound(_)))
+    ));
+    let wrong_base = BootChainPin {
+        boot_profile: "other".into(),
+        ..base.clone()
+    };
+    assert!(matches!(
+        resolve("loader.efi", Some(&wrong_base)),
+        Err(TempestError::Protocol(ProtocolError::FileNotFound(_)))
+    ));
+    // Malformed names never reach the base manifest.
+    assert!(matches!(
+        resolve("../loader.efi", Some(&base)),
+        Err(TempestError::Protocol(ProtocolError::AccessViolation(_)))
+    ));
+    assert_eq!(
+        store.pinned_count_for_profile("base", "loader.efi", base.version_id),
+        0
+    );
+}
+
+#[test]
+fn active_resolution_serves_declared_names_from_the_active_base() {
+    let dir = tempfile::tempdir().unwrap();
+    for name in ["kernel", "loader", "shim"] {
+        std::fs::write(dir.path().join(name), name).unwrap();
+    }
+    let store = VersionStore::new();
+    let base = store
+        .atomic_switch_for_profile(
+            "base".into(),
+            "b1".into(),
+            vec![
+                ("loader.efi".into(), dir.path().join("loader")),
+                ("shim.efi".into(), dir.path().join("shim")),
+            ],
+        )
+        .unwrap();
+    let focal = store
+        .atomic_switch_for_profile_with_inheritance(
+            "focal".into(),
+            "f1".into(),
+            vec![("vmlinuz".into(), dir.path().join("kernel"))],
+            Some(ReleaseInheritance::new("base", vec!["loader.efi".into()]).unwrap()),
+        )
+        .unwrap();
+    let pins = store.active_release_pins("focal").unwrap().unwrap();
+    assert_eq!(pins.release.group_id, focal.group_id);
+    assert_eq!(pins.base.as_ref().unwrap().group_id, base.group_id);
+    assert_eq!(
+        store.active_releases.load().inherits["focal"].names,
+        vec!["loader.efi".to_string()]
+    );
+    assert!(
+        store
+            .active_release_pins("base")
+            .unwrap()
+            .unwrap()
+            .base
+            .is_none()
+    );
+
+    let (resolved, pins) = store
+        .resolve_active_file_with_pins("focal", "loader.efi", dir.path(), true)
+        .unwrap();
+    assert_eq!(resolved.path, dir.path().join("loader"));
+    assert_eq!(resolved.boot_chain.as_ref().unwrap().boot_profile, "base");
+    let pins = pins.unwrap();
+    assert_eq!(pins.release.boot_profile, "focal");
+    assert_eq!(pins.base.unwrap().boot_profile, "base");
+    let pinned = resolved.pinned_version.unwrap();
+    store.unpin_version_for_profile(
+        &pinned.boot_profile,
+        &pinned.logical_name,
+        pinned.version_id,
+    );
+    // Undeclared base names never fall through to the base release.
+    assert!(matches!(
+        store.resolve_active_file_with_pins("focal", "shim.efi", dir.path(), false),
+        Err(TempestError::Protocol(ProtocolError::FileNotFound(_)))
+    ));
+}
+
+#[test]
+fn inheritance_transitions_enforce_one_level_and_declared_membership() {
+    let names = |list: &[&str]| -> HashSet<String> { list.iter().map(|n| n.to_string()).collect() };
+    let declare = |from: &str, list: &[&str]| {
+        ReleaseInheritance::new(from, list.iter().map(|n| n.to_string()).collect()).unwrap()
+    };
+    let facts = |list: &[&str], inherits: Option<ReleaseInheritance>| ActiveReleaseFacts {
+        names: names(list),
+        inherits,
+    };
+    let refused = |result: Result<(), TempestError>| match result {
+        Err(error) => error.to_string(),
+        Ok(()) => panic!("transition unexpectedly accepted"),
+    };
+    let mut active = HashMap::new();
+    let loader = declare("base", &["loader.efi"]);
+    let own = names(&["vmlinuz"]);
+
+    // No active base.
+    assert!(
+        refused(check_inheritance_transition(
+            "focal",
+            Some((&own, Some(&loader))),
+            &active
+        ))
+        .contains("no active release")
+    );
+    active.insert("base".to_string(), facts(&["loader.efi", "x"], None));
+    check_inheritance_transition("focal", Some((&own, Some(&loader))), &active).unwrap();
+    // Missing declared name, self-inheritance, own+inherited conflict.
+    assert!(
+        refused(check_inheritance_transition(
+            "focal",
+            Some((&own, Some(&declare("base", &["loader.efi", "y"])))),
+            &active
+        ))
+        .contains("does not provide y")
+    );
+    assert!(check_inheritance_transition("base", Some((&own, Some(&loader))), &active).is_err());
+    assert!(
+        refused(check_inheritance_transition(
+            "focal",
+            Some((&names(&["loader.efi"]), Some(&loader))),
+            &active
+        ))
+        .contains("also a release file")
+    );
+
+    active.insert(
+        "focal".to_string(),
+        facts(&["vmlinuz"], Some(loader.clone())),
+    );
+    // One level: a derived profile cannot be a base.
+    assert!(
+        refused(check_inheritance_transition(
+            "jammy",
+            Some((&names(&["x"]), Some(&declare("focal", &["vmlinuz"])))),
+            &active
+        ))
+        .contains("only one level")
+    );
+    // Base transitions must keep inherited names and stay non-inheriting.
+    assert!(
+        refused(check_inheritance_transition(
+            "base",
+            Some((&names(&["x"]), None)),
+            &active
+        ))
+        .contains("would drop loader.efi")
+    );
+    active.insert("other".to_string(), facts(&["o"], None));
+    assert!(
+        refused(check_inheritance_transition(
+            "base",
+            Some((&names(&["loader.efi"]), Some(&declare("other", &["o"])))),
+            &active
+        ))
+        .contains("cannot inherit while")
+    );
+    assert!(
+        refused(check_inheritance_transition("base", None, &active)).contains("inherits from base")
+    );
+    check_inheritance_transition("base", Some((&names(&["loader.efi"]), None)), &active).unwrap();
+    // The derived profile itself may drop or change its declaration.
+    check_inheritance_transition("focal", None, &active).unwrap();
+    check_inheritance_transition("focal", Some((&own, None)), &active).unwrap();
+}
+
+#[test]
+fn inheritance_declaration_is_canonical_and_bound_into_the_manifest_digest() {
+    let declared = ReleaseInheritance::new("base", vec!["b".into(), "a".into()]).unwrap();
+    assert_eq!(declared.names, vec!["a".to_string(), "b".to_string()]);
+    assert!(declared.declares("a") && !declared.declares("c"));
+    for (from, list) in [
+        ("base", vec![]),
+        ("bad profile", vec!["a".to_string()]),
+        ("base", vec!["a".to_string(), "a".to_string()]),
+        ("base", vec!["../a".to_string()]),
+        (
+            "base",
+            (0..=MAX_INHERITED_NAMES).map(|i| format!("n{i}")).collect(),
+        ),
+    ] {
+        assert!(ReleaseInheritance::new(from, list).is_err());
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a"), "a").unwrap();
+    std::fs::write(dir.path().join("k"), "k").unwrap();
+    let store = VersionStore::new();
+    store
+        .atomic_switch_for_profile(
+            "base".into(),
+            "b1".into(),
+            vec![("a".into(), dir.path().join("a"))],
+        )
+        .unwrap();
+    let group = store
+        .atomic_switch_for_profile_with_inheritance(
+            "focal".into(),
+            "f1".into(),
+            vec![("k".into(), dir.path().join("k"))],
+            Some(ReleaseInheritance::new("base", vec!["a".into()]).unwrap()),
+        )
+        .unwrap();
+    assert!(group.manifest.verify_digest().unwrap());
+    let payload = String::from_utf8(group.manifest.signed_bytes().unwrap()).unwrap();
+    assert!(
+        payload.contains(r#""inherits":{"from":"base","names":["a"]}"#),
+        "{payload}"
+    );
+    let mut altered = group.manifest.clone();
+    altered.inherits = Some(ReleaseInheritance::new("other", vec!["a".into()]).unwrap());
+    assert!(!altered.verify_digest().unwrap());
+    altered.inherits = None;
+    assert!(!altered.verify_digest().unwrap());
 }

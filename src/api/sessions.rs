@@ -14,7 +14,8 @@ use axum::response::{IntoResponse, Response};
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
-use super::RegisterSessionResponse;
+use super::{PinnedReleaseInfo, RegisterSessionResponse};
+use crate::error::TempestError;
 use crate::server::{BootSessionEntry, ServerState, active_boot_session};
 
 const MAX_BATCH: usize = 32;
@@ -274,18 +275,32 @@ fn prepare(
             entry.boot_epoch
         }
     });
-    let pinned_boot_chain = match &existing {
+    let (pinned_boot_chain, pinned_base_chain) = match &existing {
         Some(entry)
             if !request.new_epoch
                 && entry.boot_profile == request.boot_profile
                 && entry.pinned_boot_chain.is_some() =>
         {
-            entry.pinned_boot_chain.clone()
+            (
+                entry.pinned_boot_chain.clone(),
+                entry.pinned_base_chain.clone(),
+            )
         }
-        _ => state
+        // The inheritance base is pinned with the profile release, never later.
+        _ => match state
             .version_store
-            .active_boot_chain_for_profile(&request.boot_profile)
-            .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid boot_profile"))?,
+            .active_release_pins(&request.boot_profile)
+        {
+            Ok(Some(pins)) => (Some(pins.release), pins.base),
+            Ok(None) => (None, None),
+            Err(TempestError::Protocol(crate::error::ProtocolError::AccessViolation(_))) => {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Release cutover in progress; retry registration",
+                ));
+            }
+            Err(_) => return Err((StatusCode::BAD_REQUEST, "Invalid boot_profile")),
+        },
     };
     if request.require_managed && pinned_boot_chain.is_none() {
         return Err((StatusCode::CONFLICT, "Active managed release required"));
@@ -294,6 +309,7 @@ fn prepare(
     let manifest_digest = pinned_boot_chain
         .as_ref()
         .map(|pin| pin.manifest_digest.clone());
+    let base_release = pinned_base_chain.as_ref().map(PinnedReleaseInfo::from);
     let ttl = Duration::from_secs(request.ttl_seconds.unwrap_or(600).min(3600));
     let artifact_token = format!(
         "{}{}",
@@ -311,12 +327,14 @@ fn prepare(
             boot_epoch,
             artifact_token_hash,
             pinned_boot_chain,
+            pinned_base_chain,
             expires_at: Instant::now() + ttl,
         },
         RegisterSessionResponse {
             artifact_token,
             boot_profile: response_profile,
             manifest_digest,
+            base_release,
             expires_at,
             boot_epoch,
         },

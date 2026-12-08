@@ -310,7 +310,8 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "409":
           description: |
-            Session profile conflicts with an existing pin or release cutover,
+            Session profile conflicts with an existing pin or release cutover
+            (including a cutover of the release's inheritance base profile),
             a required managed release is unavailable, the issuer's durable
             session/release snapshot is stale, or a concurrent registration for
             the same client superseded this request.
@@ -487,11 +488,27 @@ paths:
               schema:
                 $ref: "#/components/schemas/GroupInfo"
         "400":
-          $ref: "#/components/responses/BadRequest"
+          description: >-
+            Invalid identifier, file mapping, or `inherits` declaration (body
+            starts with `Invalid inherits:` for an invalid base profile or name
+            list, inheritance from the release's own profile, or a declared
+            name that is also one of the release's files).
+          content:
+            text/plain:
+              schema:
+                type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
         "409":
-          description: Cutover timed out, conflicted with another mutation, or active/pinned history leaves no room within the 100-group limit.
+          description: >-
+            Cutover timed out, conflicted with another mutation, active/pinned
+            history leaves no room within the 100-group limit, or release
+            inheritance refused activation (body starts with `release
+            inheritance:`): the declared base profile has no active release,
+            itself inherits, or lacks a declared name; or this release would
+            drop a name another active release inherits from this profile, or
+            would inherit while another active release inherits from this
+            profile.
           content:
             text/plain:
               schema:
@@ -523,7 +540,9 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "409":
-          description: Mutation conflict.
+          description: >-
+            Mutation conflict, or the restored release would violate release
+            inheritance (body starts with `release inheritance:`).
           content:
             text/plain:
               schema:
@@ -557,7 +576,12 @@ paths:
         "404":
           description: The boot profile has no active release.
         "409":
-          description: Requested group is not active, cutover is active, or mutation conflicted.
+          description: >-
+            Requested group is not active, cutover is active, mutation
+            conflicted, or release inheritance refused withdrawal (body starts
+            with `release inheritance:`) because another active release
+            inherits from this profile or a live session pins this release as
+            its inheritance base.
           content:
             text/plain:
               schema:
@@ -585,7 +609,9 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "409":
-          description: Mutation or exact-identity conflict.
+          description: >-
+            Mutation or exact-identity conflict, or the restored release would
+            violate release inheritance.
         "500":
           $ref: "#/components/responses/InternalError"
   /api/v2/versions/withdraw:
@@ -611,7 +637,9 @@ paths:
         "404":
           description: The boot profile has no active release.
         "409":
-          description: Requested exact identity is not active or mutation conflicted.
+          description: >-
+            Requested exact identity is not active, mutation conflicted, or
+            release inheritance refused withdrawal (see v1 withdraw).
         "500":
           $ref: "#/components/responses/InternalError"
   /api/v1/artifacts/{filename}:
@@ -680,6 +708,14 @@ paths:
               schema:
                 type: string
                 pattern: "^[0-9a-f]{64}$"
+            x-tempest-served-from-profile:
+              description: >-
+                Profile whose pinned release supplied the bytes. Differs from
+                x-tempest-boot-profile only for a name the session's release
+                declares in `inherits`; group and manifest headers then
+                identify the pinned base release that served it.
+              schema:
+                type: string
             x-tempest-group-id:
               schema:
                 type: string
@@ -798,6 +834,14 @@ paths:
               schema:
                 type: string
                 pattern: "^[0-9a-f]{64}$"
+            x-tempest-served-from-profile:
+              description: >-
+                Profile whose pinned release supplied the bytes. Differs from
+                x-tempest-boot-profile only for a name the session's release
+                declares in `inherits`; group and manifest headers then
+                identify the pinned base release that served it.
+              schema:
+                type: string
             x-tempest-group-id:
               schema:
                 type: string
@@ -1156,6 +1200,14 @@ components:
         transport:
           type: string
           enum: [TFTP, HTTP, HTTP_NATIVE]
+        served_from_profile:
+          type: string
+          description: >-
+            Profile whose pinned release supplied a managed artifact. The
+            record's boot_profile remains the session profile; this is the
+            inheritance base profile when the session's release declares the
+            name in `inherits`, and group_id/manifest_digest then identify the
+            base release.
       additionalProperties: false
     ServerInfo:
       type: object
@@ -1247,6 +1299,11 @@ components:
         manifest_digest:
           type: [string, "null"]
           description: Pinned release manifest digest; null for an unmanaged session.
+        base_release:
+          $ref: "#/components/schemas/PinnedRelease"
+          description: >-
+            Inheritance base release pinned atomically with the session's
+            release when that release declares `inherits`; omitted otherwise.
         artifact_token:
           type: string
           minLength: 64
@@ -1258,6 +1315,46 @@ components:
         boot_epoch:
           type: integer
           minimum: 1
+    PinnedRelease:
+      type: object
+      required: [boot_profile, group_id, version_id, manifest_digest]
+      properties:
+        boot_profile:
+          type: string
+        group_id:
+          type: string
+        version_id:
+          type: integer
+          minimum: 1
+        manifest_digest:
+          type: string
+          pattern: "^[0-9a-f]{64}$"
+      additionalProperties: false
+    ReleaseInheritance:
+      type: object
+      description: >-
+        Explicit inheritance: only `names` resolve from the pinned release of
+        boot profile `from`; every other name missing from the release fails
+        closed. One level only: the base's active release must not itself
+        declare `inherits`, must contain every name, and no name may also be one
+        of the release's own files. Part of the authenticated manifest payload.
+      required: [from, names]
+      properties:
+        from:
+          type: string
+          pattern: "^[A-Za-z0-9._-]{1,64}$"
+          description: Base boot profile; must differ from the release's own profile.
+        names:
+          type: array
+          minItems: 1
+          maxItems: 100
+          uniqueItems: true
+          description: Safe relative logical names; returned sorted.
+          items:
+            type: string
+            minLength: 1
+            maxLength: 255
+      additionalProperties: false
     DeployRequest:
       type: object
       required: [group_id, files]
@@ -1285,6 +1382,13 @@ components:
           type: string
           enum: [drain_all, preserve_sessions]
           default: drain_all
+          description: >-
+            drain_all waits for transfer and session pins on the outgoing
+            release, including sessions that pin it as their inheritance base.
+            The wait is process-local: it covers pins held by the node handling
+            this request, not sessions on other SQL-backed replicas.
+        inherits:
+          $ref: "#/components/schemas/ReleaseInheritance"
     FileMapping:
       type: object
       required: [name, path]
@@ -1430,6 +1534,9 @@ components:
           pattern: "^[0-9a-f]{64}$"
         manifest_signature:
           type: [string, "null"]
+        inherits:
+          $ref: "#/components/schemas/ReleaseInheritance"
+          description: Inheritance declaration bound into the manifest digest; omitted when absent.
     VersionInfoPage:
       type: object
       required: [items, next_cursor]

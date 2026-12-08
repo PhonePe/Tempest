@@ -278,6 +278,7 @@ fn insert_native_boot_session(state: &ServerState, client_ip: IpAddr, boot_profi
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         },
     );
@@ -622,6 +623,7 @@ async fn managed_http_ranges_stream_only_the_selected_verified_bytes() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         }),
     );
@@ -1045,6 +1047,7 @@ async fn test_http_artifacts_stay_on_session_pinned_version_group() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         }),
     );
@@ -1227,6 +1230,7 @@ async fn test_http_cache_reuses_verified_snapshot_without_touching_tftp_cache() 
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         }),
     );
@@ -1282,6 +1286,7 @@ async fn test_http_cache_reuses_recent_unmanaged_snapshot_without_touching_tftp_
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         }),
     );
@@ -1397,6 +1402,7 @@ async fn test_http_artifact_route_allows_seeded_pxe_client_without_api_key() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         }),
     );
@@ -1754,6 +1760,7 @@ async fn test_http_artifact_rejects_versioned_parent_symlink_escape() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         }),
     );
@@ -2393,6 +2400,7 @@ async fn session_revocation_requires_the_current_artifact_token() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         }),
     );
@@ -2436,6 +2444,7 @@ async fn disconnected_session_revocation_waiter_does_not_start_mutation() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         }),
     );
@@ -2521,6 +2530,7 @@ async fn artifact_token_cannot_be_replayed_from_another_client() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         }),
     );

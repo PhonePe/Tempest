@@ -166,6 +166,17 @@ impl PersistenceStore {
         Err(disabled())
     }
 
+    /// Rejects durable session and base pinning because no repository is compiled.
+    pub async fn pin_boot_session_with_base(
+        &self,
+        _client_ip: IpAddr,
+        _boot_epoch: u64,
+        _pin: &BootChainPin,
+        _base_pin: Option<&BootChainPin>,
+    ) -> Result<bool, TempestError> {
+        Err(disabled())
+    }
+
     /// Rejects durable session deletion because no repository is compiled.
     pub async fn delete_boot_session(&self, _client_ip: IpAddr) -> Result<(), TempestError> {
         Err(disabled())

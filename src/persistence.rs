@@ -12,8 +12,9 @@ use sqlx::any::{AnyConnectOptions, AnyPoolOptions, AnyRow};
 
 use crate::error::TempestError;
 use crate::features::versioning::{
-    BootChainManifest, BootChainPin, FileVersion, ManifestArtifact, VersionGroup, VersionId,
-    is_valid_boot_profile,
+    ActiveReleaseFacts, BootChainManifest, BootChainPin, FileVersion, ManifestArtifact,
+    ReleaseInheritance, VersionGroup, VersionId, check_inheritance_transition,
+    inheritance_conflict, is_valid_boot_profile,
 };
 use crate::server::BootSessionEntry;
 use crate::sqlx_instrumentation::{TracedPool, TracedTransaction};
@@ -22,6 +23,8 @@ const MAX_PERSISTED_GROUPS: usize = 100;
 const MAX_PERSISTED_FILES_PER_GROUP: usize = 100;
 const MAX_PERSISTED_JSON_BYTES: usize = 1024 * 1024;
 const MAX_PERSISTED_SNAPSHOT_JSON_BYTES: usize = 16 * 1024 * 1024;
+/// Bound values per row in one boot-session upsert.
+const SESSION_COLUMNS: usize = 16;
 
 pub(crate) mod deletion_coordination;
 pub use deletion_coordination::ReaderRegistration;
@@ -76,11 +79,21 @@ fn version_group_table_sql(dialect: DatabaseDialect) -> String {
             manifest_signature TEXT NULL,
             manifest_json {json_type} NOT NULL,
             files_json {json_type} NOT NULL,
+            inherits_from VARCHAR(64) NULL,
             active BOOLEAN NOT NULL,
             updated_at TEXT NOT NULL,
             PRIMARY KEY (boot_profile, group_id)
         )"
     )
+}
+
+/// Selects active releases read by the durable inheritance check.
+#[derive(Clone, Copy)]
+enum ActiveReleaseFilter<'a> {
+    /// The active release of one profile.
+    Profile(&'a str),
+    /// Active releases that declare this profile as their inheritance base.
+    InheritsFrom(&'a str),
 }
 
 /// Serializable manifest representation stored in the control database.
@@ -92,6 +105,8 @@ struct PersistedManifest {
     #[serde(with = "crate::timestamp")]
     created_at: jiff::Timestamp,
     artifacts: Vec<ManifestArtifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inherits: Option<ReleaseInheritance>,
     manifest_digest: String,
     signature: Option<String>,
 }
@@ -104,6 +119,7 @@ impl From<&BootChainManifest> for PersistedManifest {
             version_id: manifest.version_id,
             created_at: manifest.created_at,
             artifacts: manifest.artifacts.clone(),
+            inherits: manifest.inherits.clone(),
             manifest_digest: manifest.manifest_digest.clone(),
             signature: manifest.signature.clone(),
         }
@@ -118,6 +134,7 @@ impl From<PersistedManifest> for BootChainManifest {
             version_id: manifest.version_id,
             created_at: manifest.created_at,
             artifacts: manifest.artifacts,
+            inherits: manifest.inherits,
             manifest_digest: manifest.manifest_digest,
             signature: manifest.signature,
         }
@@ -516,6 +533,12 @@ impl PersistenceStore {
                          AND s.pinned_group_id = g.group_id
                          AND s.pinned_version_id = g.version_id
                          AND s.pinned_manifest_digest = g.manifest_digest)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM tempest_boot_sessions s
+                       WHERE s.expires_at > $1 AND s.base_boot_profile = g.boot_profile
+                         AND s.base_group_id = g.group_id
+                         AND s.base_version_id = g.version_id
+                         AND s.base_manifest_digest = g.manifest_digest)
                  ORDER BY g.created_at ASC, g.boot_profile ASC, g.group_id ASC LIMIT 1",
             ),
             DatabaseDialect::MySql => (
@@ -534,6 +557,12 @@ impl PersistenceStore {
                          AND s.pinned_group_id = g.group_id
                          AND s.pinned_version_id = g.version_id
                          AND s.pinned_manifest_digest = g.manifest_digest)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM tempest_boot_sessions s
+                       WHERE s.expires_at > ? AND s.base_boot_profile = g.boot_profile
+                         AND s.base_group_id = g.group_id
+                         AND s.base_version_id = g.version_id
+                         AND s.base_manifest_digest = g.manifest_digest)
                  ORDER BY g.created_at ASC, g.boot_profile ASC, g.group_id ASC LIMIT 1",
             ),
         };
@@ -582,6 +611,7 @@ impl PersistenceStore {
                     .bind(i32::from(require_oversized))
                     .bind(json_limit)
                     .bind(json_limit)
+                    .bind(&now)
                     .bind(&now),
             };
             let Some(candidate) = candidate
@@ -723,6 +753,10 @@ impl PersistenceStore {
                 pinned_group_id VARCHAR(128) NULL,
                 pinned_version_id BIGINT NULL,
                 pinned_manifest_digest VARCHAR(128) NULL,
+                base_boot_profile VARCHAR(64) NULL,
+                base_group_id VARCHAR(128) NULL,
+                base_version_id BIGINT NULL,
+                base_manifest_digest VARCHAR(128) NULL,
                 artifact_token_hash VARCHAR(64) NULL,
                 expires_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -765,7 +799,7 @@ impl PersistenceStore {
             .await
             .map_err(|e| persistence_error("initialize tempest_state_revision", e))?;
 
-        self.ensure_boot_session_columns().await?;
+        self.ensure_columns().await?;
         self.migrate_deletion_coordination().await?;
 
         Ok(())
@@ -788,22 +822,59 @@ impl PersistenceStore {
         Ok(count != 2)
     }
 
-    /// Adds boot-session pin columns missing from an older schema.
-    async fn ensure_boot_session_columns(&self) -> Result<(), TempestError> {
+    /// Adds release and boot-session columns missing from an older schema.
+    async fn ensure_columns(&self) -> Result<(), TempestError> {
         let columns = [
-            ("boot_epoch", "BIGINT NOT NULL DEFAULT 1"),
-            ("pinned_group_id", "VARCHAR(128) NULL"),
-            ("pinned_version_id", "BIGINT NULL"),
-            ("pinned_manifest_digest", "VARCHAR(128) NULL"),
-            ("artifact_token_hash", "VARCHAR(64) NULL"),
+            (
+                "tempest_boot_sessions",
+                "boot_epoch",
+                "BIGINT NOT NULL DEFAULT 1",
+            ),
+            (
+                "tempest_boot_sessions",
+                "pinned_group_id",
+                "VARCHAR(128) NULL",
+            ),
+            ("tempest_boot_sessions", "pinned_version_id", "BIGINT NULL"),
+            (
+                "tempest_boot_sessions",
+                "pinned_manifest_digest",
+                "VARCHAR(128) NULL",
+            ),
+            (
+                "tempest_boot_sessions",
+                "artifact_token_hash",
+                "VARCHAR(64) NULL",
+            ),
+            (
+                "tempest_boot_sessions",
+                "base_boot_profile",
+                "VARCHAR(64) NULL",
+            ),
+            (
+                "tempest_boot_sessions",
+                "base_group_id",
+                "VARCHAR(128) NULL",
+            ),
+            ("tempest_boot_sessions", "base_version_id", "BIGINT NULL"),
+            (
+                "tempest_boot_sessions",
+                "base_manifest_digest",
+                "VARCHAR(128) NULL",
+            ),
+            // Releases written before inheritance cannot declare it, so NULL is exact.
+            (
+                "tempest_version_groups",
+                "inherits_from",
+                "VARCHAR(64) NULL",
+            ),
         ];
 
-        for (column, definition) in columns {
-            if !self.boot_session_column_exists(column).await? {
-                let sql =
-                    format!("ALTER TABLE tempest_boot_sessions ADD COLUMN {column} {definition}");
+        for (table, column, definition) in columns {
+            if !self.column_exists(table, column).await? {
+                let sql = format!("ALTER TABLE {table} ADD COLUMN {column} {definition}");
                 sqlx::query(&sql).execute(&self.pool).await.map_err(|e| {
-                    persistence_error(format!("add boot session column {column}").as_str(), e)
+                    persistence_error(format!("add column {table}.{column}").as_str(), e)
                 })?;
             }
         }
@@ -811,31 +882,32 @@ impl PersistenceStore {
         Ok(())
     }
 
-    /// Checks schema metadata for one boot-session column.
-    async fn boot_session_column_exists(&self, column: &str) -> Result<bool, TempestError> {
+    /// Checks schema metadata for one column.
+    async fn column_exists(&self, table: &str, column: &str) -> Result<bool, TempestError> {
         let sql = match self.dialect {
             DatabaseDialect::Postgres => {
                 "SELECT COUNT(*) AS count FROM information_schema.columns
                  WHERE table_schema = current_schema()
-                   AND table_name = 'tempest_boot_sessions'
-                   AND column_name = $1"
+                   AND table_name = $1
+                   AND column_name = $2"
             }
             DatabaseDialect::MySql => {
                 "SELECT COUNT(*) AS count FROM information_schema.columns
                  WHERE table_schema = DATABASE()
-                   AND table_name = 'tempest_boot_sessions'
+                   AND table_name = ?
                    AND column_name = ?"
             }
         };
 
         let row = sqlx::query(sql)
+            .bind(table)
             .bind(column)
             .fetch_one(&self.pool)
             .await
-            .map_err(|e| persistence_error("check boot session column", e))?;
+            .map_err(|e| persistence_error("check schema column", e))?;
         let count: i64 = row
             .try_get("count")
-            .map_err(|e| persistence_error("read boot session column count", e))?;
+            .map_err(|e| persistence_error("read schema column count", e))?;
         Ok(count > 0)
     }
 
@@ -885,14 +957,16 @@ impl PersistenceStore {
             DatabaseDialect::Postgres => {
                 "INSERT INTO tempest_version_groups
                 (boot_profile, group_id, version_id, created_at, manifest_digest,
-                 manifest_signature, manifest_json, files_json, active, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, $9)"
+                 manifest_signature, manifest_json, files_json, active, updated_at,
+                 inherits_from)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, $9, $10)"
             }
             DatabaseDialect::MySql => {
                 "INSERT INTO tempest_version_groups
                 (boot_profile, group_id, version_id, created_at, manifest_digest,
-                 manifest_signature, manifest_json, files_json, active, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, TRUE, ?)"
+                 manifest_signature, manifest_json, files_json, active, updated_at,
+                 inherits_from)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, TRUE, ?, ?)"
             }
         };
 
@@ -906,6 +980,13 @@ impl PersistenceStore {
             .bind(manifest_json)
             .bind(files_json)
             .bind(crate::timestamp::to_rfc3339(jiff::Timestamp::now()))
+            .bind(
+                group
+                    .manifest
+                    .inherits
+                    .as_ref()
+                    .map(|inherits| inherits.from.as_str()),
+            )
             .execute(tx.executor())
             .await
             .map_err(|error| match &error {
@@ -917,6 +998,8 @@ impl PersistenceStore {
                 }
                 _ => persistence_error("persist version group", error),
             })?;
+        self.check_durable_inheritance(&mut tx, &group.boot_profile)
+            .await?;
 
         self.prune_version_groups_in_tx(&mut tx).await?;
 
@@ -985,6 +1068,8 @@ impl PersistenceStore {
                 "cannot persist rollback; group not found for profile {boot_profile}: {group_id}"
             )));
         }
+        self.check_durable_inheritance(&mut tx, boot_profile)
+            .await?;
 
         tx.commit()
             .await
@@ -1006,6 +1091,32 @@ impl PersistenceStore {
             .await?;
         self.reject_reserved_group(&mut tx, boot_profile, group_id)
             .await?;
+        // Live sessions on any instance may hold this release as their inheritance base.
+        let base_session_sql = match self.dialect {
+            DatabaseDialect::Postgres => {
+                "SELECT client_ip FROM tempest_boot_sessions
+                 WHERE base_boot_profile = $1 AND base_group_id = $2 AND expires_at > $3
+                 LIMIT 1 FOR UPDATE"
+            }
+            DatabaseDialect::MySql => {
+                "SELECT client_ip FROM tempest_boot_sessions
+                 WHERE base_boot_profile = ? AND base_group_id = ? AND expires_at > ?
+                 LIMIT 1 FOR UPDATE"
+            }
+        };
+        if sqlx::query(base_session_sql)
+            .bind(boot_profile)
+            .bind(group_id)
+            .bind(crate::timestamp::to_rfc3339(jiff::Timestamp::now()))
+            .fetch_optional(tx.executor())
+            .await
+            .map_err(|e| persistence_error("check withdrawal base sessions", e))?
+            .is_some()
+        {
+            return Err(inheritance_conflict(format!(
+                "active release of profile {boot_profile} is pinned as an inheritance base by a live session"
+            )));
+        }
         let mut query = sqlx::query(self.withdraw_group_sql(manifest_digest.is_some()))
             .bind(crate::timestamp::to_rfc3339(jiff::Timestamp::now()))
             .bind(boot_profile)
@@ -1022,10 +1133,127 @@ impl PersistenceStore {
                 "active version changed for profile {boot_profile}; retry against durable state"
             )));
         }
+        self.check_durable_inheritance(&mut tx, boot_profile)
+            .await?;
         tx.commit()
             .await
             .map_err(|e| persistence_error("commit version withdrawal", e))?;
         Ok(())
+    }
+
+    /// Validates inheritance edges touching `boot_profile` after an in-transaction change.
+    ///
+    /// Runs under the state-revision lock held by every version mutation, so
+    /// concurrent instances cannot activate releases that jointly violate the
+    /// one-level, declared-names-only inheritance contract. Only the changed
+    /// profile, its declared base, and the active releases inheriting from it
+    /// are read, so the cost does not grow with unrelated profiles.
+    async fn check_durable_inheritance(
+        &self,
+        tx: &mut TracedTransaction<'_>,
+        boot_profile: &str,
+    ) -> Result<(), TempestError> {
+        let next = self
+            .locked_active_facts(tx, ActiveReleaseFilter::Profile(boot_profile))
+            .await?
+            .pop()
+            .map(|(_, facts)| facts);
+        // `inherits_from` is written only with the manifest it summarizes and is
+        // verified against it on every snapshot load, so this indexed lookup finds
+        // the same dependents as a scan of every active manifest.
+        let mut related: std::collections::HashMap<_, _> = self
+            .locked_active_facts(tx, ActiveReleaseFilter::InheritsFrom(boot_profile))
+            .await?
+            .into_iter()
+            .collect();
+        if let Some(base) = next.as_ref().and_then(|facts| facts.inherits.as_ref()) {
+            related.extend(
+                self.locked_active_facts(tx, ActiveReleaseFilter::Profile(&base.from))
+                    .await?,
+            );
+        }
+        check_inheritance_transition(
+            boot_profile,
+            next.as_ref()
+                .map(|facts| (&facts.names, facts.inherits.as_ref())),
+            &related,
+        )
+    }
+
+    /// Current, row-locking read of bounded active-release membership and declarations.
+    async fn locked_active_facts(
+        &self,
+        tx: &mut TracedTransaction<'_>,
+        filter: ActiveReleaseFilter<'_>,
+    ) -> Result<Vec<(String, ActiveReleaseFacts)>, TempestError> {
+        let (sql, value, max_rows) = match (self.dialect, filter) {
+            (DatabaseDialect::Postgres, ActiveReleaseFilter::Profile(profile)) => (
+                "SELECT boot_profile, LEFT(manifest_json, $1) AS manifest_json
+                 FROM tempest_version_groups WHERE active = TRUE AND boot_profile = $2
+                 ORDER BY boot_profile LIMIT $3 FOR UPDATE",
+                profile,
+                1,
+            ),
+            (DatabaseDialect::MySql, ActiveReleaseFilter::Profile(profile)) => (
+                "SELECT boot_profile, LEFT(manifest_json, ?) AS manifest_json
+                 FROM tempest_version_groups WHERE active = TRUE AND boot_profile = ?
+                 ORDER BY boot_profile LIMIT ? FOR UPDATE",
+                profile,
+                1,
+            ),
+            (DatabaseDialect::Postgres, ActiveReleaseFilter::InheritsFrom(base)) => (
+                "SELECT boot_profile, LEFT(manifest_json, $1) AS manifest_json
+                 FROM tempest_version_groups WHERE active = TRUE AND inherits_from = $2
+                 ORDER BY boot_profile LIMIT $3 FOR UPDATE",
+                base,
+                MAX_PERSISTED_GROUPS,
+            ),
+            (DatabaseDialect::MySql, ActiveReleaseFilter::InheritsFrom(base)) => (
+                "SELECT boot_profile, LEFT(manifest_json, ?) AS manifest_json
+                 FROM tempest_version_groups WHERE active = TRUE AND inherits_from = ?
+                 ORDER BY boot_profile LIMIT ? FOR UPDATE",
+                base,
+                MAX_PERSISTED_GROUPS,
+            ),
+        };
+        let json_fetch_bytes = i32::try_from(MAX_PERSISTED_JSON_BYTES + 1)
+            .map_err(|_| TempestError::Persistence("JSON byte limit is invalid".into()))?;
+        let fetch_limit = i64::try_from(max_rows + 1)
+            .map_err(|_| TempestError::Persistence("group limit is invalid".into()))?;
+        let rows = sqlx::query(sql)
+            .bind(json_fetch_bytes)
+            .bind(value)
+            .bind(fetch_limit)
+            .fetch_all(tx.executor())
+            .await
+            .map_err(|e| persistence_error("load active releases for inheritance", e))?;
+        if rows.len() > max_rows {
+            return Err(TempestError::Persistence(format!(
+                "active releases for inheritance exceed {max_rows}"
+            )));
+        }
+        rows.into_iter()
+            .map(|row| {
+                let profile = row_text(&row, "boot_profile")?;
+                let manifest_json = row_text(&row, "manifest_json")?;
+                if manifest_json.len() > MAX_PERSISTED_JSON_BYTES {
+                    return Err(TempestError::Persistence(format!(
+                        "version group JSON exceeds {MAX_PERSISTED_JSON_BYTES} bytes"
+                    )));
+                }
+                let manifest =
+                    parse_json::<PersistedManifest>("parse manifest_json", &manifest_json)?;
+                let facts = ActiveReleaseFacts {
+                    names: manifest
+                        .artifacts
+                        .into_iter()
+                        .map(|artifact| artifact.logical_name)
+                        .collect(),
+                    inherits: manifest.inherits,
+                };
+                Ok((profile, facts))
+            })
+            .collect()
     }
 
     /// Loads a bounded persisted group snapshot in profile/version order.
@@ -1052,7 +1280,7 @@ impl PersistenceStore {
             DatabaseDialect::Postgres => {
                 "SELECT boot_profile, group_id, version_id, created_at,
                         LEFT(manifest_json, $1) AS manifest_json,
-                        LEFT(files_json, $1) AS files_json,
+                        LEFT(files_json, $1) AS files_json, inherits_from,
                         CASE WHEN active THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS active
                  FROM tempest_version_groups
                  ORDER BY active DESC, updated_at DESC LIMIT $2"
@@ -1060,7 +1288,7 @@ impl PersistenceStore {
             DatabaseDialect::MySql => {
                 "SELECT boot_profile, group_id, version_id, created_at,
                         LEFT(manifest_json, ?) AS manifest_json,
-                        LEFT(files_json, ?) AS files_json,
+                        LEFT(files_json, ?) AS files_json, inherits_from,
                         CAST(active AS SIGNED) AS active
                  FROM tempest_version_groups
                  ORDER BY active DESC, updated_at DESC LIMIT ?"
@@ -1142,6 +1370,21 @@ impl PersistenceStore {
 
         let manifest: BootChainManifest =
             parse_json::<PersistedManifest>("parse manifest_json", &manifest_json)?.into();
+        // Dependent lookups trust this column, so it must match the signed declaration.
+        let inherits_from: Option<String> = row
+            .try_get("inherits_from")
+            .map_err(|e| persistence_error("read inherits_from", e))?;
+        if inherits_from.as_deref()
+            != manifest
+                .inherits
+                .as_ref()
+                .map(|inherits| inherits.from.as_str())
+        {
+            return Err(persistence_error(
+                "load version groups",
+                "inherits_from does not match the manifest declaration",
+            ));
+        }
         let persisted_files =
             parse_json::<Vec<PersistedFileVersion>>("parse files_json", &files_json)?;
         if persisted_files.len() > MAX_PERSISTED_FILES_PER_GROUP
@@ -1226,8 +1469,9 @@ impl PersistenceStore {
                 "INSERT INTO tempest_boot_sessions
                 (client_ip, boot_profile, client_mac, serial, trace_id, boot_epoch,
                  pinned_group_id, pinned_version_id, pinned_manifest_digest, artifact_token_hash,
-                 expires_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                 expires_at, updated_at, base_boot_profile, base_group_id, base_version_id,
+                 base_manifest_digest)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
              ON CONFLICT (client_ip) DO UPDATE SET
                 boot_profile = excluded.boot_profile,
                 client_mac = excluded.client_mac,
@@ -1239,14 +1483,19 @@ impl PersistenceStore {
                 pinned_manifest_digest = excluded.pinned_manifest_digest,
                 artifact_token_hash = excluded.artifact_token_hash,
                 expires_at = excluded.expires_at,
-                updated_at = excluded.updated_at"
+                updated_at = excluded.updated_at,
+                base_boot_profile = excluded.base_boot_profile,
+                base_group_id = excluded.base_group_id,
+                base_version_id = excluded.base_version_id,
+                base_manifest_digest = excluded.base_manifest_digest"
             }
             DatabaseDialect::MySql => {
                 "INSERT INTO tempest_boot_sessions
                 (client_ip, boot_profile, client_mac, serial, trace_id, boot_epoch,
                  pinned_group_id, pinned_version_id, pinned_manifest_digest, artifact_token_hash,
-                 expires_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 expires_at, updated_at, base_boot_profile, base_group_id, base_version_id,
+                 base_manifest_digest)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                 boot_profile = VALUES(boot_profile),
                 client_mac = VALUES(client_mac),
@@ -1258,14 +1507,18 @@ impl PersistenceStore {
                 pinned_manifest_digest = VALUES(pinned_manifest_digest),
                 artifact_token_hash = VALUES(artifact_token_hash),
                 expires_at = VALUES(expires_at),
-                updated_at = VALUES(updated_at)"
+                updated_at = VALUES(updated_at),
+                base_boot_profile = VALUES(base_boot_profile),
+                base_group_id = VALUES(base_group_id),
+                base_version_id = VALUES(base_version_id),
+                base_manifest_digest = VALUES(base_manifest_digest)"
             }
         };
         let values = (0..entries.len())
             .map(|row| {
-                let columns = (1..=12)
+                let columns = (1..=SESSION_COLUMNS)
                     .map(|column| match self.dialect {
-                        DatabaseDialect::Postgres => format!("${}", row * 12 + column),
+                        DatabaseDialect::Postgres => format!("${}", row * SESSION_COLUMNS + column),
                         DatabaseDialect::MySql => "?".to_string(),
                     })
                     .collect::<Vec<_>>()
@@ -1275,14 +1528,21 @@ impl PersistenceStore {
             .collect::<Vec<_>>()
             .join(", ");
         let first_row = match self.dialect {
-            DatabaseDialect::Postgres => "($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
-            DatabaseDialect::MySql => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            DatabaseDialect::Postgres => {
+                "($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)"
+            }
+            DatabaseDialect::MySql => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         };
         // Only generated placeholders are interpolated; every value remains bound.
         let upsert_sql = template.replacen(first_row, &values, 1);
         let pinned_groups: Vec<_> = entries
             .iter()
-            .filter_map(|(_, entry)| entry.pinned_boot_chain.as_ref())
+            .flat_map(|(_, entry)| {
+                entry
+                    .pinned_boot_chain
+                    .iter()
+                    .chain(entry.pinned_base_chain.iter())
+            })
             .map(|pin| (pin.boot_profile.as_str(), pin.group_id.as_str()))
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
@@ -1302,6 +1562,13 @@ impl PersistenceStore {
                 .map_err(|_| {
                     TempestError::Persistence("pinned version exceeds database range".into())
                 })?;
+            let base_pin = entry.pinned_base_chain.as_ref();
+            let base_version = base_pin
+                .map(|pin| i64::try_from(pin.version_id))
+                .transpose()
+                .map_err(|_| {
+                    TempestError::Persistence("pinned version exceeds database range".into())
+                })?;
             query = query
                 .bind(client_ip.to_string())
                 .bind(&entry.boot_profile)
@@ -1314,7 +1581,11 @@ impl PersistenceStore {
                 .bind(pin.map(|pin| pin.manifest_digest.as_str()))
                 .bind(entry.artifact_token_hash.map(hex::encode))
                 .bind(crate::timestamp::to_rfc3339(expires_at))
-                .bind(crate::timestamp::to_rfc3339(now));
+                .bind(crate::timestamp::to_rfc3339(now))
+                .bind(base_pin.map(|pin| pin.boot_profile.as_str()))
+                .bind(base_pin.map(|pin| pin.group_id.as_str()))
+                .bind(base_version)
+                .bind(base_pin.map(|pin| pin.manifest_digest.as_str()));
         }
         let mut tx = self
             .pool
@@ -1359,14 +1630,16 @@ impl PersistenceStore {
         let (session_sql, release_sql) = match self.dialect {
             DatabaseDialect::Postgres => (
                 "SELECT boot_profile, boot_epoch, artifact_token_hash, pinned_group_id,
-                 pinned_version_id, pinned_manifest_digest FROM tempest_boot_sessions
+                 pinned_version_id, pinned_manifest_digest, base_boot_profile, base_group_id,
+                 base_version_id, base_manifest_digest FROM tempest_boot_sessions
                  WHERE client_ip = $1 AND expires_at > $2 FOR UPDATE",
                 "SELECT group_id, version_id, manifest_digest FROM tempest_version_groups
                  WHERE boot_profile = $1 AND active = TRUE FOR UPDATE",
             ),
             DatabaseDialect::MySql => (
                 "SELECT boot_profile, boot_epoch, artifact_token_hash, pinned_group_id,
-                 pinned_version_id, pinned_manifest_digest FROM tempest_boot_sessions
+                 pinned_version_id, pinned_manifest_digest, base_boot_profile, base_group_id,
+                 base_version_id, base_manifest_digest FROM tempest_boot_sessions
                  WHERE client_ip = ? AND expires_at > ? FOR UPDATE",
                 "SELECT group_id, version_id, manifest_digest FROM tempest_version_groups
                  WHERE boot_profile = ? AND active = TRUE FOR UPDATE",
@@ -1401,7 +1674,20 @@ impl PersistenceStore {
                     let digest: Option<String> = row
                         .try_get("pinned_manifest_digest")
                         .map_err(|e| persistence_error("read session digest", e))?;
+                    let base_profile: Option<String> = row
+                        .try_get("base_boot_profile")
+                        .map_err(|e| persistence_error("read session base profile", e))?;
+                    let base_group: Option<String> = row
+                        .try_get("base_group_id")
+                        .map_err(|e| persistence_error("read session base group", e))?;
+                    let base_version: Option<i64> = row
+                        .try_get("base_version_id")
+                        .map_err(|e| persistence_error("read session base version", e))?;
+                    let base_digest: Option<String> = row
+                        .try_get("base_manifest_digest")
+                        .map_err(|e| persistence_error("read session base digest", e))?;
                     let pin = previous.pinned_boot_chain.as_ref();
+                    let base_pin = previous.pinned_base_chain.as_ref();
                     profile == previous.boot_profile
                         && u64::try_from(epoch).ok() == Some(previous.boot_epoch)
                         && token == previous.artifact_token_hash.map(hex::encode)
@@ -1409,6 +1695,12 @@ impl PersistenceStore {
                         && version.and_then(|v| u64::try_from(v).ok())
                             == pin.map(|pin| pin.version_id)
                         && digest.as_deref() == pin.map(|pin| pin.manifest_digest.as_str())
+                        && base_profile.as_deref() == base_pin.map(|pin| pin.boot_profile.as_str())
+                        && base_group.as_deref() == base_pin.map(|pin| pin.group_id.as_str())
+                        && base_version.and_then(|v| u64::try_from(v).ok())
+                            == base_pin.map(|pin| pin.version_id)
+                        && base_digest.as_deref()
+                            == base_pin.map(|pin| pin.manifest_digest.as_str())
                 }
                 _ => false,
             };
@@ -1422,6 +1714,7 @@ impl PersistenceStore {
                     && previous.boot_profile == entry.boot_profile
                     && previous.pinned_boot_chain.is_some()
                     && previous.pinned_boot_chain == entry.pinned_boot_chain
+                    && previous.pinned_base_chain == entry.pinned_base_chain
             });
             if retains_pin {
                 continue;
@@ -1454,8 +1747,44 @@ impl PersistenceStore {
                     "durable active release changed".into(),
                 ));
             }
+            if let Some(base_pin) = &entry.pinned_base_chain {
+                if !self.release_is_active(tx, release_sql, base_pin).await? {
+                    return Err(TempestError::Conflict(
+                        "durable active release changed".into(),
+                    ));
+                }
+            }
         }
         Ok(())
+    }
+
+    /// Current read of whether `pin` is exactly its profile's active release.
+    async fn release_is_active(
+        &self,
+        tx: &mut TracedTransaction<'_>,
+        release_sql: &str,
+        pin: &BootChainPin,
+    ) -> Result<bool, TempestError> {
+        let Some(row) = sqlx::query(release_sql)
+            .bind(&pin.boot_profile)
+            .fetch_optional(tx.executor())
+            .await
+            .map_err(|e| persistence_error("check active session release", e))?
+        else {
+            return Ok(false);
+        };
+        let group: String = row
+            .try_get("group_id")
+            .map_err(|e| persistence_error("read active group", e))?;
+        let version: i64 = row
+            .try_get("version_id")
+            .map_err(|e| persistence_error("read active version", e))?;
+        let digest: String = row
+            .try_get("manifest_digest")
+            .map_err(|e| persistence_error("read active digest", e))?;
+        Ok(group == pin.group_id
+            && u64::try_from(version).ok() == Some(pin.version_id)
+            && digest == pin.manifest_digest)
     }
 
     /// Sets a live session's first pin to an exact, durably active release.
@@ -1471,13 +1800,30 @@ impl PersistenceStore {
         boot_epoch: u64,
         pin: &BootChainPin,
     ) -> Result<bool, TempestError> {
+        self.pin_boot_session_with_base(client_ip, boot_epoch, pin, None)
+            .await
+    }
+
+    /// Like [`Self::pin_boot_session`], also pinning the release's inheritance base.
+    ///
+    /// Both identities must be durably active and are recorded in one CAS, so
+    /// the base release is fixed at the same moment as the session release.
+    pub async fn pin_boot_session_with_base(
+        &self,
+        client_ip: IpAddr,
+        boot_epoch: u64,
+        pin: &BootChainPin,
+        base_pin: Option<&BootChainPin>,
+    ) -> Result<bool, TempestError> {
         let (release_sql, sql) = match self.dialect {
             DatabaseDialect::Postgres => (
                 "SELECT group_id FROM tempest_version_groups
                  WHERE boot_profile = $1 AND group_id = $2 AND version_id = $3
                    AND manifest_digest = $4 AND active = TRUE FOR UPDATE",
                 "UPDATE tempest_boot_sessions SET pinned_group_id = $1,
-                 pinned_version_id = $2, pinned_manifest_digest = $3, updated_at = $4
+                 pinned_version_id = $2, pinned_manifest_digest = $3, updated_at = $4,
+                 base_boot_profile = $8, base_group_id = $9, base_version_id = $10,
+                 base_manifest_digest = $11
                  WHERE client_ip = $5 AND boot_profile = $6 AND boot_epoch = $7
                    AND pinned_group_id IS NULL AND pinned_version_id IS NULL
                    AND pinned_manifest_digest IS NULL AND expires_at > $4",
@@ -1487,7 +1833,9 @@ impl PersistenceStore {
                  WHERE boot_profile = ? AND group_id = ? AND version_id = ?
                    AND manifest_digest = ? AND active = TRUE FOR UPDATE",
                 "UPDATE tempest_boot_sessions SET pinned_group_id = ?,
-                 pinned_version_id = ?, pinned_manifest_digest = ?, updated_at = ?
+                 pinned_version_id = ?, pinned_manifest_digest = ?, updated_at = ?,
+                 base_boot_profile = ?, base_group_id = ?, base_version_id = ?,
+                 base_manifest_digest = ?
                  WHERE client_ip = ? AND boot_profile = ? AND boot_epoch = ?
                    AND pinned_group_id IS NULL AND pinned_version_id IS NULL
                    AND pinned_manifest_digest IS NULL AND expires_at > ?",
@@ -1495,44 +1843,66 @@ impl PersistenceStore {
         };
         let epoch = i64::try_from(boot_epoch)
             .map_err(|_| TempestError::Persistence("boot epoch exceeds database range".into()))?;
-        let version = i64::try_from(pin.version_id).map_err(|_| {
-            TempestError::Persistence("pinned version exceeds database range".into())
-        })?;
+        let version_of = |pin: &BootChainPin| {
+            i64::try_from(pin.version_id).map_err(|_| {
+                TempestError::Persistence("pinned version exceeds database range".into())
+            })
+        };
+        let version = version_of(pin)?;
+        let base_version = base_pin.map(version_of).transpose()?;
         let mut tx = self
             .pool
             .begin()
             .await
             .map_err(|e| persistence_error("begin boot session pin", e))?;
         self.bump_state_revision(&mut tx).await?;
-        self.reject_reserved_group(&mut tx, &pin.boot_profile, &pin.group_id)
-            .await?;
-        // A locking/current read also avoids an older MySQL repeatable-read
-        // snapshot authorizing a stale selection after waiting for a writer.
-        if sqlx::query(release_sql)
-            .bind(&pin.boot_profile)
-            .bind(&pin.group_id)
-            .bind(version)
-            .bind(&pin.manifest_digest)
-            .fetch_optional(tx.executor())
-            .await
-            .map_err(|e| persistence_error("check first pin release identity", e))?
-            .is_none()
-        {
-            return Ok(false);
+        for (pin, version) in std::iter::once((pin, version)).chain(base_pin.zip(base_version)) {
+            self.reject_reserved_group(&mut tx, &pin.boot_profile, &pin.group_id)
+                .await?;
+            // A locking/current read also avoids an older MySQL repeatable-read
+            // snapshot authorizing a stale selection after waiting for a writer.
+            if sqlx::query(release_sql)
+                .bind(&pin.boot_profile)
+                .bind(&pin.group_id)
+                .bind(version)
+                .bind(&pin.manifest_digest)
+                .fetch_optional(tx.executor())
+                .await
+                .map_err(|e| persistence_error("check first pin release identity", e))?
+                .is_none()
+            {
+                return Ok(false);
+            }
         }
         // Sample time after acquiring the mutation lock, not before waiting.
         let now = crate::timestamp::to_rfc3339(jiff::Timestamp::now());
-        let mut query = sqlx::query(sql)
+        let base_profile = base_pin.map(|pin| pin.boot_profile.as_str());
+        let base_group = base_pin.map(|pin| pin.group_id.as_str());
+        let base_digest = base_pin.map(|pin| pin.manifest_digest.as_str());
+        let query = sqlx::query(sql)
             .bind(&pin.group_id)
             .bind(version)
             .bind(&pin.manifest_digest)
-            .bind(&now)
-            .bind(client_ip.to_string())
-            .bind(&pin.boot_profile)
-            .bind(epoch);
-        if self.dialect == DatabaseDialect::MySql {
-            query = query.bind(&now);
-        }
+            .bind(&now);
+        let query = match self.dialect {
+            DatabaseDialect::Postgres => query
+                .bind(client_ip.to_string())
+                .bind(&pin.boot_profile)
+                .bind(epoch)
+                .bind(base_profile)
+                .bind(base_group)
+                .bind(base_version)
+                .bind(base_digest),
+            DatabaseDialect::MySql => query
+                .bind(base_profile)
+                .bind(base_group)
+                .bind(base_version)
+                .bind(base_digest)
+                .bind(client_ip.to_string())
+                .bind(&pin.boot_profile)
+                .bind(epoch)
+                .bind(&now),
+        };
         let pinned = query
             .execute(tx.executor())
             .await
@@ -1689,6 +2059,7 @@ impl PersistenceStore {
             DatabaseDialect::Postgres => {
                 "SELECT client_ip, boot_profile, client_mac, serial, trace_id, boot_epoch,
                     pinned_group_id, pinned_version_id, pinned_manifest_digest,
+                    base_boot_profile, base_group_id, base_version_id, base_manifest_digest,
                     artifact_token_hash, expires_at
              FROM tempest_boot_sessions
              WHERE expires_at > $1
@@ -1698,6 +2069,7 @@ impl PersistenceStore {
             DatabaseDialect::MySql => {
                 "SELECT client_ip, boot_profile, client_mac, serial, trace_id, boot_epoch,
                     pinned_group_id, pinned_version_id, pinned_manifest_digest,
+                    base_boot_profile, base_group_id, base_version_id, base_manifest_digest,
                     artifact_token_hash, expires_at
              FROM tempest_boot_sessions
              WHERE expires_at > ?
@@ -1755,6 +2127,18 @@ impl PersistenceStore {
                 let pinned_manifest_digest: Option<String> = row
                     .try_get("pinned_manifest_digest")
                     .map_err(|e| persistence_error("read pinned_manifest_digest", e))?;
+                let base_boot_profile: Option<String> = row
+                    .try_get("base_boot_profile")
+                    .map_err(|e| persistence_error("read base_boot_profile", e))?;
+                let base_group_id: Option<String> = row
+                    .try_get("base_group_id")
+                    .map_err(|e| persistence_error("read base_group_id", e))?;
+                let base_version_id: Option<i64> = row
+                    .try_get("base_version_id")
+                    .map_err(|e| persistence_error("read base_version_id", e))?;
+                let base_manifest_digest: Option<String> = row
+                    .try_get("base_manifest_digest")
+                    .map_err(|e| persistence_error("read base_manifest_digest", e))?;
                 let artifact_token_hash: Option<String> = row
                     .try_get("artifact_token_hash")
                     .map_err(|e| persistence_error("read artifact_token_hash", e))?;
@@ -1778,30 +2162,38 @@ impl PersistenceStore {
                 let ttl = Duration::try_from(expires_at.duration_since(jiff::Timestamp::now()))
                     .unwrap_or_default();
 
-                let pinned_boot_chain =
-                    match (pinned_group_id, pinned_version_id, pinned_manifest_digest) {
-                        (Some(group_id), Some(version_id), Some(manifest_digest)) => {
-                            let version_id = u64::try_from(version_id).map_err(|_| {
-                                persistence_error(
-                                    "load boot sessions",
-                                    "pinned version must be non-negative",
-                                )
-                            })?;
-                            Some(BootChainPin {
-                                boot_profile: boot_profile.clone(),
-                                group_id,
-                                version_id,
-                                manifest_digest,
-                            })
-                        }
-                        (None, None, None) => None,
-                        _ => {
-                            return Err(persistence_error(
-                                "load boot sessions",
-                                "incomplete pinned boot-chain identity",
-                            ));
-                        }
-                    };
+                let pinned_boot_chain = stored_boot_chain_pin(
+                    &boot_profile,
+                    pinned_group_id,
+                    pinned_version_id,
+                    pinned_manifest_digest,
+                )?;
+                let base_identity = stored_boot_chain_pin(
+                    &boot_profile,
+                    base_group_id,
+                    base_version_id,
+                    base_manifest_digest,
+                )?;
+                // A base pin needs a session pin and belongs to another profile.
+                let pinned_base_chain = match (base_boot_profile, base_identity) {
+                    (None, None) => None,
+                    (Some(base_profile), Some(pin))
+                        if is_valid_boot_profile(&base_profile)
+                            && base_profile != boot_profile
+                            && pinned_boot_chain.is_some() =>
+                    {
+                        Some(BootChainPin {
+                            boot_profile: base_profile,
+                            ..pin
+                        })
+                    }
+                    _ => {
+                        return Err(persistence_error(
+                            "load boot sessions",
+                            "invalid pinned base release identity",
+                        ));
+                    }
+                };
 
                 let boot_epoch = u64::try_from(boot_epoch).map_err(|_| {
                     persistence_error("load boot sessions", "boot epoch must be positive")
@@ -1823,11 +2215,39 @@ impl PersistenceStore {
                         boot_epoch,
                         artifact_token_hash,
                         pinned_boot_chain,
+                        pinned_base_chain,
                         expires_at: Instant::now() + ttl,
                     },
                 ))
             })
             .collect()
+    }
+}
+
+/// Decodes one nullable stored boot-chain identity; partial identities fail closed.
+fn stored_boot_chain_pin(
+    boot_profile: &str,
+    group_id: Option<String>,
+    version_id: Option<i64>,
+    manifest_digest: Option<String>,
+) -> Result<Option<BootChainPin>, TempestError> {
+    match (group_id, version_id, manifest_digest) {
+        (Some(group_id), Some(version_id), Some(manifest_digest)) => {
+            let version_id = u64::try_from(version_id).map_err(|_| {
+                persistence_error("load boot sessions", "pinned version must be non-negative")
+            })?;
+            Ok(Some(BootChainPin {
+                boot_profile: boot_profile.to_string(),
+                group_id,
+                version_id,
+                manifest_digest,
+            }))
+        }
+        (None, None, None) => Ok(None),
+        _ => Err(persistence_error(
+            "load boot sessions",
+            "incomplete pinned boot-chain identity",
+        )),
     }
 }
 
@@ -2071,6 +2491,7 @@ mod tests {
                     content_hash: file.content_hash,
                     size: file.size,
                 }],
+                inherits: None,
                 manifest_digest: "00".repeat(32),
                 signature: None,
             },
@@ -2097,6 +2518,7 @@ mod tests {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(60),
         };
         store.persist_boot_session(client_ip, &entry).await.unwrap();
@@ -2249,6 +2671,7 @@ mod tests {
                         version_id: pinned.version_id,
                         manifest_digest: pinned.manifest.manifest_digest.clone(),
                     }),
+                    pinned_base_chain: None,
                     expires_at: Instant::now() + Duration::from_secs(300),
                 },
             )
@@ -2303,6 +2726,7 @@ mod tests {
             boot_epoch: 2,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(60),
         };
         store.persist_boot_session(client_ip, &entry).await.unwrap();
@@ -2346,6 +2770,7 @@ mod tests {
             boot_epoch: 2,
             artifact_token_hash: Some([2; 32]),
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(60),
         };
         store.persist_boot_session(ip, &entry).await.unwrap();
@@ -2386,6 +2811,7 @@ mod tests {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(60),
         };
         store.persist_boot_session(first, &entry).await.unwrap();

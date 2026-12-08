@@ -59,6 +59,7 @@ async fn numeric_headers_preserve_native_audit_identity_and_cleanup() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: None,
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         },
     );
