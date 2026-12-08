@@ -141,7 +141,7 @@ impl PersistenceStore {
             .await
             .map_err(|e| persistence_error("migrate deletion coordination", e))?;
         }
-        // Bounded point lookups rather than scanning unrelated readers/sessions.
+        // Bounded point lookups rather than scanning unrelated readers, sessions, or releases.
         for (table, index, columns) in [
             (
                 "tempest_group_readers",
@@ -152,6 +152,16 @@ impl PersistenceStore {
                 "tempest_boot_sessions",
                 "tempest_sessions_group_idx",
                 "boot_profile, pinned_group_id",
+            ),
+            (
+                "tempest_boot_sessions",
+                "tempest_sessions_base_group_idx",
+                "base_boot_profile, base_group_id",
+            ),
+            (
+                "tempest_version_groups",
+                "tempest_groups_inherits_from_idx",
+                "inherits_from",
             ),
         ] {
             let statement = match self.dialect {
@@ -336,6 +346,15 @@ impl PersistenceStore {
         )).bind(&identity.profile).bind(&identity.group).bind(crate::timestamp::to_rfc3339(jiff::Timestamp::now()))
             .fetch_optional(tx.executor()).await.map_err(|e| persistence_error("check deletion sessions", e))?;
         if session.is_some() {
+            return Err(CoordinationError::LiveSession);
+        }
+        // Sessions of another profile may pin this release as their inheritance base.
+        let base = sqlx::query(self.coordination_sql(
+            "SELECT client_ip FROM tempest_boot_sessions WHERE base_boot_profile = $1 AND base_group_id = $2 AND expires_at > $3 LIMIT 1 FOR UPDATE",
+            "SELECT client_ip FROM tempest_boot_sessions WHERE base_boot_profile = ? AND base_group_id = ? AND expires_at > ? LIMIT 1 FOR UPDATE",
+        )).bind(&identity.profile).bind(&identity.group).bind(crate::timestamp::to_rfc3339(jiff::Timestamp::now()))
+            .fetch_optional(tx.executor()).await.map_err(|e| persistence_error("check deletion base sessions", e))?;
+        if base.is_some() {
             return Err(CoordinationError::LiveSession);
         }
         let reader = sqlx::query(self.coordination_sql(

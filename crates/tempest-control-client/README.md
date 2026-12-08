@@ -12,8 +12,10 @@ It supports:
 - requesting capability-confined verification of retained release artifacts;
 - previewing dependency-aware deletion and confirming exact-identity retained
   metadata removal when persistence is disabled (never artifact bytes);
-- deploying, rolling back, and withdrawing releases; and
-- registering or advancing source-IP boot sessions.
+- deploying, rolling back, and withdrawing releases, including explicit
+  release inheritance; and
+- registering or advancing source-IP boot sessions and reading both pinned
+  release identities when inheritance is active.
 
 The client accepts HTTP or HTTPS base URLs, disables redirects, propagates an
 optional `x-api-key`, bounds successful JSON responses to 16 MiB, and bounds

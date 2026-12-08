@@ -95,7 +95,10 @@ Choose a policy deliberately:
 - `preserve_sessions`: normal rollout. Existing session pins remain on the old
   group; new sessions use the new group after affected transfers drain.
 - `drain_all`: withdrawal of a known-bad release. Activation waits for affected
-  transfer and session pins, subject to the bounded timeout.
+  transfer and session pins, including sessions that pin the release as an
+  inheritance base, subject to the bounded timeout. The wait covers the node
+  performing the cutover only; other SQL-backed replicas adopt the new release
+  when they synchronize, and their existing sessions keep their pins.
 
 A failed timeout or persistence revision conflict leaves the prior active group
 in place. Rollback reactivates a retained verified group. Withdrawal requires

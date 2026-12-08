@@ -180,6 +180,7 @@ fn terminal_delivery_record(sequence: usize) -> AuditRecord {
         manifest_digest: Some("ab".repeat(32)),
         phase: "KERNEL".to_string(),
         transport: "TFTP".to_string(),
+        served_from_profile: Some("default".to_string()),
     });
     record
 }
@@ -217,6 +218,7 @@ fn maximally_escaped_record() -> AuditRecord {
     delivery.manifest_digest = Some("\"".repeat(128));
     delivery.phase = "\\".repeat(64);
     delivery.transport = "\"".repeat(16);
+    delivery.served_from_profile = Some("\\".repeat(64));
     record
 }
 
@@ -270,6 +272,7 @@ fn encoded_record_omits_absent_optional_identity() {
         manifest_digest: None,
         phase: "CONFIG".to_string(),
         transport: "TFTP".to_string(),
+        served_from_profile: None,
     });
     let (encoded, _) = encode_audit_record(&record).unwrap();
     let record: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
@@ -277,6 +280,7 @@ fn encoded_record_omits_absent_optional_identity() {
     assert!(!delivery.contains_key("group_id"));
     assert!(!delivery.contains_key("artifact_version_id"));
     assert!(!delivery.contains_key("manifest_digest"));
+    assert!(!delivery.contains_key("served_from_profile"));
 }
 
 #[test]

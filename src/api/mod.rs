@@ -57,6 +57,8 @@ mod additional_hotpath_tests;
 
 #[cfg(test)]
 mod deletion_route_tests;
+#[cfg(test)]
+mod inheritance_tests;
 
 #[cfg(test)]
 mod numeric_header_tests;
@@ -361,6 +363,7 @@ impl HttpArtifactTransferGuard {
             manifest_digest: boot_chain.map(|pin| pin.manifest_digest.clone()),
             phase: phase.as_str().to_string(),
             transport: transport.to_string(),
+            served_from_profile: boot_chain.map(|pin| pin.boot_profile.clone()),
         };
         Self {
             state,
@@ -385,13 +388,22 @@ impl HttpArtifactTransferGuard {
         }
     }
 
+    /// Labels metrics and logs by the profile whose release served the bytes, as TFTP
+    /// does; audit records keep the session profile as request identity.
+    fn served_profile(&self) -> &str {
+        self.delivery
+            .served_from_profile
+            .as_deref()
+            .unwrap_or(&self.boot_profile)
+    }
+
     /// Starts transport metrics after the artifact is ready to stream.
     fn start(&mut self) {
         self.started = true;
         self.metrics.start_time = Some(Instant::now());
         self.state.metrics.transfer_started_for_transport(
             &self.phase,
-            &self.boot_profile,
+            self.served_profile(),
             self.transport,
         );
     }
@@ -481,7 +493,7 @@ impl HttpArtifactTransferGuard {
         self.release_pin();
         self.state.metrics.transfer_completed_for_transport(
             &self.phase,
-            &self.boot_profile,
+            self.served_profile(),
             &self.metrics,
             self.transport,
         );
@@ -490,7 +502,7 @@ impl HttpArtifactTransferGuard {
             transport = self.transport,
             client = %self.client_ip,
             filename = %self.filename,
-            boot_profile = %self.boot_profile,
+            boot_profile = %self.served_profile(),
             phase = self.phase.as_str(),
             content_hash = ?self.metrics.content_hash.as_deref(),
             bytes = self.metrics.bytes_sent,
@@ -511,14 +523,14 @@ impl HttpArtifactTransferGuard {
         if self.started {
             self.state.metrics.transfer_failed_for_transport(
                 &self.phase,
-                &self.boot_profile,
+                self.served_profile(),
                 self.transport,
             );
             warn!(
                 transport = self.transport,
                 client = %self.client_ip,
                 filename = %self.filename,
-                boot_profile = %self.boot_profile,
+                boot_profile = %self.served_profile(),
                 phase = self.phase.as_str(),
                 content_hash = ?self.metrics.content_hash.as_deref(),
                 bytes = self.metrics.bytes_sent,
@@ -993,11 +1005,9 @@ async fn serve_session_artifact(
     }
 
     let boot_chain = resolved_file.boot_chain;
-    let boot_profile = resolved_file
-        .pinned_version
-        .as_ref()
-        .map(|pinned| pinned.boot_profile.clone())
-        .unwrap_or_else(|| session.boot_profile.clone());
+    // An inherited name keeps the session profile as request identity; the
+    // serving release is reported separately as served-from evidence.
+    let boot_profile = session.boot_profile.clone();
     let phase = state.phase_classifier.classify(&filename);
     let content_hash = resolved_file.content_hash;
     let pinned_version = resolved_file.pinned_version;
@@ -1251,6 +1261,7 @@ async fn serve_session_artifact(
         );
     }
     if let Some(pin) = boot_chain.as_ref() {
+        insert_header(headers, "x-tempest-served-from-profile", &pin.boot_profile);
         insert_header(headers, "x-tempest-group-id", &pin.group_id);
         headers.insert("x-tempest-version-id", numeric_header_value(pin.version_id));
         insert_header(headers, "x-tempest-manifest-digest", &pin.manifest_digest);
@@ -1682,11 +1693,34 @@ struct RegisterSessionRequest {
     require_managed: bool,
 }
 
+/// Exact identity of a release pinned by a boot session.
+#[derive(Serialize)]
+struct PinnedReleaseInfo {
+    boot_profile: String,
+    group_id: String,
+    version_id: u64,
+    manifest_digest: String,
+}
+
+impl From<&crate::features::versioning::BootChainPin> for PinnedReleaseInfo {
+    fn from(pin: &crate::features::versioning::BootChainPin) -> Self {
+        Self {
+            boot_profile: pin.boot_profile.clone(),
+            group_id: pin.group_id.clone(),
+            version_id: pin.version_id,
+            manifest_digest: pin.manifest_digest.clone(),
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct RegisterSessionResponse {
     artifact_token: String,
     boot_profile: String,
     manifest_digest: Option<String>,
+    /// Inheritance base release pinned with the session's release, if declared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    base_release: Option<PinnedReleaseInfo>,
     #[serde(with = "crate::timestamp")]
     expires_at: jiff::Timestamp,
     boot_epoch: u64,

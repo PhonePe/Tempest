@@ -332,7 +332,8 @@ To contribute, follow this order:
 1. A provisioning service activates a version group for a boot profile.
 2. It registers the client IP and intended profile with `POST /api/v1/sessions`.
 3. The first managed artifact request pins that boot epoch to the active
-   boot-chain manifest.
+   boot-chain manifest (and, when that release declares `inherits`, to the
+   base profile's active release in the same atomic step).
 4. Later TFTP RRQs, bearer-token HTTP GETs, and optional native HTTP Boot GETs
    resolve against the same manifest, even if a new group becomes active for
    new sessions.
@@ -415,6 +416,56 @@ the bearer capability for later HTTP requests; registering again rotates the
 token. Persist the client-side capability securely if the provisioning service
 needs to survive a restart. Keep both transports and session registration on
 the same server until any replica has synchronized.
+
+A live session resolves strictly within its own profile's pinned manifest, so
+a name missing there is refused (TFTP ERROR 1 / HTTP 404). A release may
+instead declare **explicit inheritance** when it is published:
+
+```json
+{
+  "boot_profile": "focal",
+  "group_id": "focal-r7",
+  "files": [{"name": "vmlinuz", "path": "/srv/tftp/focal/vmlinuz"}],
+  "inherits": {"from": "base", "names": ["boot/loader.efi"]}
+}
+```
+
+Only the declared `names` resolve from the base profile's release; every other
+missing name still fails closed. The base can be any other profile, one level
+only. Activation (switch, drain-gated switch, or rollback) is refused with HTTP
+409 (body `release inheritance: ...`) unless the base has an active release
+that does not itself declare `inherits` and contains every declared name. A
+declared name that is also one of the release's own files is rejected (HTTP
+400); there is no override. Once a release inherits from a profile, activating
+a base release that drops an inherited name, that itself declares `inherits`,
+or withdrawing the base is refused until the dependent release changes.
+
+When a session pins an inheriting release (at registration or its first managed
+request), it pins the base profile's active release in the same step; the
+registration response reports it as `base_release`. A later base publish does
+not change what that session sees. A base pin protects the base release from
+deletion and history pruning, blocks withdrawal of that base release, and
+counts for `drain_all` cutovers exactly like a direct pin; it is released with
+the session. Like every cutover, `drain_all` waits only for pins held by the
+node performing it, not for sessions on other replicas
+([Security Boundaries](#security-boundaries)).
+
+The declaration is part of the authenticated manifest payload (and so of
+`manifest_digest`/signature), and group responses expose it as `inherits`. It
+authenticates **which base profile and names** the release trusts, not a
+specific base release: the base release is authenticated by its own manifest.
+Publishing a new base release therefore changes what **new** sessions receive
+without changing the inheriting release's digest or signature; sessions already
+pinned keep their base release, and `base_release` plus the audit record below
+identify exactly which one served each file.
+
+Audit records keep the session `boot_profile` and add
+`delivery.served_from_profile`, with group and manifest identifying the release
+that served the file; HTTP responses add `x-tempest-served-from-profile`.
+Per-profile transfer metrics and transfer logs are labeled by that serving
+profile on both TFTP and HTTP. With SQL persistence, the declaration is stored
+in the manifest, its base profile in an indexed `inherits_from` column, and the
+base pin on the session row (columns added automatically on startup).
 
 SQL-backed registration compares the issuer's prior session and selected release
 with durable state under the mutation lock. A competing issuer or unseen release

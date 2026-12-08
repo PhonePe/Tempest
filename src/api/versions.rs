@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use crate::error::TempestError;
 use crate::features::versioning::{
-    DEFAULT_BOOT_PROFILE, GroupVerificationError, is_valid_boot_profile, is_valid_group_id,
-    is_valid_logical_name,
+    DEFAULT_BOOT_PROFILE, GroupVerificationError, ReleaseInheritance, inheritance_conflict_message,
+    is_valid_boot_profile, is_valid_group_id, is_valid_logical_name,
 };
 use crate::server::ServerState;
 use axum::extract::{Json, Query, State};
@@ -52,6 +52,9 @@ struct GroupInfo {
     created_at: String,
     manifest_digest: String,
     manifest_signature: Option<String>,
+    /// Explicit inheritance bound into the manifest digest, when declared.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inherits: Option<ReleaseInheritance>,
 }
 
 /// Coherent active-release and history view used by integrity controllers.
@@ -109,6 +112,7 @@ fn group_info(group: crate::features::versioning::VersionGroup) -> GroupInfo {
         created_at: crate::timestamp::to_rfc3339(group.created_at),
         manifest_digest: group.manifest.manifest_digest,
         manifest_signature: group.manifest.signature,
+        inherits: group.manifest.inherits,
     }
 }
 
@@ -117,6 +121,18 @@ fn is_valid_manifest_digest(digest: &str) -> bool {
         && digest
             .bytes()
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+/// Maps a release-inheritance refusal to `409` with its operator-visible reason.
+fn inheritance_refusal(error: &TempestError) -> axum::response::Response {
+    match inheritance_conflict_message(error) {
+        Some(message) => (StatusCode::CONFLICT, message.to_string()).into_response(),
+        None => (
+            StatusCode::BAD_REQUEST,
+            "Invalid inherits declaration".to_string(),
+        )
+            .into_response(),
+    }
 }
 
 /// Bounded cursor request accepted by version and group list endpoints.
@@ -278,6 +294,17 @@ pub struct DeployRequest {
     drain_timeout_ms: Option<u64>,
     #[serde(default)]
     cutover_policy: CutoverPolicy,
+    /// Names resolved from another profile's pinned release instead of `files`.
+    #[serde(default)]
+    inherits: Option<InheritsRequest>,
+}
+
+/// Explicit release-inheritance declaration accepted by deployment.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InheritsRequest {
+    from: String,
+    names: Vec<String>,
 }
 
 /// Maps a logical artifact name to its source path during deployment.
@@ -346,6 +373,24 @@ pub async fn deploy_version(
         }
     }
 
+    let inherits = match req.inherits.map(|inherits| {
+        ReleaseInheritance::new(inherits.from, inherits.names).and_then(|inherits| {
+            inherits
+                .validate_for_release(&boot_profile, logical_names.iter().copied())
+                .map(|()| inherits)
+        })
+    }) {
+        None => None,
+        Some(Ok(inherits)) => Some(inherits),
+        Some(Err(error)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("Invalid inherits: {error}"),
+            )
+                .into_response();
+        }
+    };
+
     // Preserve the operator-supplied candidates for one capability-confined
     // open-and-hash operation in the blocking worker below. Validating an
     // ambient path here and reopening it later would permit a symlink race.
@@ -391,6 +436,7 @@ pub async fn deploy_version(
                 &prepare_profile,
                 prepare_group_id,
                 files,
+                inherits,
             )
     })
     .await
@@ -431,6 +477,14 @@ pub async fn deploy_version(
         }
     };
 
+    // Refuse an unsatisfiable inheritance before waiting for any pin to drain.
+    if let Err(error) = state.version_store.ensure_activation_inheritance(&prepared) {
+        state
+            .metrics
+            .cutover_finished(cutover_started, "cutover_conflict");
+        return inheritance_refusal(&error);
+    }
+
     // Gate installation and pin waiting use VersionStore's own synchronization;
     // the global control lock is reacquired only for the final CAS/activation.
     let gated = state
@@ -466,6 +520,15 @@ pub async fn deploy_version(
                 )
                     .into_response();
             }
+            if let Err(error) = state
+                .version_store
+                .ensure_activation_inheritance(prepared.group())
+            {
+                state
+                    .metrics
+                    .cutover_finished(cutover_started, "cutover_conflict");
+                return inheritance_refusal(&error);
+            }
             if let Some(persistence) = &state.persistence {
                 let revision = match persistence.version_revision(&boot_profile).await {
                     Ok(revision) => revision,
@@ -484,6 +547,12 @@ pub async fn deploy_version(
                     .persist_version_group(prepared.group(), revision)
                     .await
                 {
+                    if inheritance_conflict_message(&error).is_some() {
+                        state
+                            .metrics
+                            .cutover_finished(cutover_started, "cutover_conflict");
+                        return inheritance_refusal(&error);
+                    }
                     let conflict = matches!(error, TempestError::Conflict(_));
                     state.metrics.cutover_finished(
                         cutover_started,
@@ -536,6 +605,12 @@ pub async fn deploy_version(
                 "Deploy cutover is waiting for existing release pins to drain".to_string(),
             )
                 .into_response()
+        }
+        Err(error) if inheritance_conflict_message(&error).is_some() => {
+            state
+                .metrics
+                .cutover_finished(cutover_started, "cutover_conflict");
+            inheritance_refusal(&error)
         }
         // Don't expose internal error details to API clients
         Err(_e) => {
@@ -630,6 +705,14 @@ pub async fn withdraw_version(
             .into_response();
     }
 
+    if let Err(error) = state
+        .version_store
+        .ensure_withdrawal_inheritance(&boot_profile)
+    {
+        state.metrics.release_event("withdrawal_failure");
+        return inheritance_refusal(&error);
+    }
+
     let result = if let Some(persistence) = &state.persistence {
         match persistence.version_revision(&boot_profile).await {
             Ok(revision) => persistence
@@ -651,6 +734,10 @@ pub async fn withdraw_version(
         Ok(()) => {
             state.metrics.release_event("withdrawal_success");
             (StatusCode::OK, "Release withdrawn").into_response()
+        }
+        Err(error) if inheritance_conflict_message(&error).is_some() => {
+            state.metrics.release_event("withdrawal_failure");
+            inheritance_refusal(&error)
         }
         Err(TempestError::Conflict(_)) => {
             state.metrics.release_event("withdrawal_failure");
@@ -843,6 +930,10 @@ pub async fn rollback_version(
     }
     let rollback = match state.version_store.reserve_verified_rollback(rollback) {
         Ok(rollback) => rollback,
+        Err(error) if inheritance_conflict_message(&error).is_some() => {
+            state.metrics.release_event("rollback_failure");
+            return inheritance_refusal(&error);
+        }
         Err(_) => {
             state.metrics.release_event("rollback_failure");
             return (
@@ -877,6 +968,10 @@ pub async fn rollback_version(
             rollback.activate();
             state.metrics.release_event("rollback_success");
             (StatusCode::OK, "Rollback successful").into_response()
+        }
+        Err(error) if inheritance_conflict_message(&error).is_some() => {
+            state.metrics.release_event("rollback_failure");
+            inheritance_refusal(&error)
         }
         Err(TempestError::Conflict(_)) => {
             state.metrics.release_event("rollback_failure");
@@ -943,6 +1038,7 @@ mod tests {
                 }],
                 drain_timeout_ms: Some(1000),
                 cutover_policy: CutoverPolicy::PreserveSessions,
+                inherits: None,
             })
         };
         let (left, right) = tokio::join!(
@@ -989,6 +1085,7 @@ mod tests {
                 }],
                 drain_timeout_ms: None,
                 cutover_policy: CutoverPolicy::DrainAll,
+                inherits: None,
             }),
         )
         .await
@@ -1028,6 +1125,7 @@ mod tests {
                 }],
                 drain_timeout_ms: None,
                 cutover_policy: CutoverPolicy::DrainAll,
+                inherits: None,
             }),
         )
         .await
@@ -1276,6 +1374,7 @@ mod tests {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: Some(pin),
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(60),
         };
         state.insert_boot_session(
@@ -1298,6 +1397,7 @@ mod tests {
             }],
             drain_timeout_ms: Some(1),
             cutover_policy,
+            inherits: None,
         };
         let response = deploy_version(
             State(state.clone()),

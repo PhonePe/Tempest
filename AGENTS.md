@@ -31,7 +31,10 @@ Before changing behavior, read the relevant source plus:
    versioned negotiation and must fit within negotiated `blksize`.
 3. **Release coherence:** profile, version-group, transfer-pin, boot-session,
    manifest, cutover, rollback, and withdrawal semantics stay in core. A pinned
-   session resolves strictly within its manifest.
+   session resolves strictly within its manifest, plus only the names that
+   manifest explicitly declares in `inherits`, which resolve in the base
+   profile's release pinned atomically with it. Inheritance is one level,
+   validated at every activation/withdrawal, and never a silent fallback.
 4. **Durable-first mutation:** when SQL persistence is enabled, commit durable
    release/session state before publishing corresponding in-memory state.
 5. **Filesystem confinement:** client names remain relative; canonical paths
@@ -144,8 +147,8 @@ Never point tests at production or shared control state.
 [`demo/l2-flat/`](demo/l2-flat/) is the core-plus-SQL integration profile. It
 builds an optimized Linux binary in the pinned Bookworm environment and does not
 link extension providers. It validates TFTP and HTTP delivery, strict manifest
-membership, release cutover, profile/session pinning, audit/metrics, and
-PostgreSQL restart recovery.
+membership, explicit release inheritance, release cutover, profile/session
+pinning, audit/metrics, and PostgreSQL restart recovery.
 
 ```bash
 python3 demo/l2-flat/demo.py check

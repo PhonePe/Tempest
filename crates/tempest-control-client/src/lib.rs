@@ -109,6 +109,9 @@ pub struct GroupInfo {
     pub manifest_digest: String,
     /// Optional Ed25519 manifest signature.
     pub manifest_signature: Option<String>,
+    /// Explicit inherited artifact names, omitted for ordinary releases.
+    #[serde(default)]
+    pub inherits: Option<ReleaseInheritance>,
 }
 
 /// Coherent active-version and release-history snapshot.
@@ -164,6 +167,15 @@ pub struct DeployFile {
     pub path: String,
 }
 
+/// Explicitly resolve selected artifact names from another profile's release.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseInheritance {
+    /// Base boot profile; must differ from the deployment's profile.
+    pub from: String,
+    /// One to 100 unique safe relative artifact names.
+    pub names: Vec<String>,
+}
+
 /// Release cutover behavior.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -187,6 +199,9 @@ pub struct DeployRequest {
     pub drain_timeout_ms: Option<u64>,
     /// Cutover behavior.
     pub cutover_policy: CutoverPolicy,
+    /// Optional explicit source for selected artifacts absent from this release.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inherits: Option<ReleaseInheritance>,
 }
 
 /// Request to reactivate a historical release.
@@ -349,12 +364,33 @@ impl ValidateRequest for DeployRequest {
         }) {
             return Err(invalid_request("invalid deployment request"));
         }
+        if let Some(inherits) = &self.inherits {
+            let mut inherited_names = HashSet::with_capacity(inherits.names.len());
+            if !valid_identifier(&inherits.from, 64)
+                || inherits.from == profile
+                || inherits.names.is_empty()
+                || inherits.names.len() > 100
+                || inherits.names.iter().any(|name| {
+                    !valid_logical_name(name)
+                        || !inherited_names.insert(name.as_str())
+                        || unique.contains(name.as_str())
+                })
+            {
+                return Err(invalid_request("invalid deployment inheritance"));
+            }
+        }
         validate_string_budget(
-            [profile, self.group_id.as_str()].into_iter().chain(
-                self.files
-                    .iter()
-                    .flat_map(|file| [file.name.as_str(), file.path.as_str()]),
-            ),
+            [profile, self.group_id.as_str()]
+                .into_iter()
+                .chain(
+                    self.files
+                        .iter()
+                        .flat_map(|file| [file.name.as_str(), file.path.as_str()]),
+                )
+                .chain(self.inherits.iter().flat_map(|inherits| {
+                    std::iter::once(inherits.from.as_str())
+                        .chain(inherits.names.iter().map(String::as_str))
+                })),
         )
     }
 }
@@ -511,10 +547,26 @@ pub struct RegisterSessionResponse {
     pub boot_profile: String,
     /// Manifest pinned by the session, absent for unmanaged sessions.
     pub manifest_digest: Option<String>,
+    /// Inheritance base pinned with the session's release, if present.
+    #[serde(default)]
+    pub base_release: Option<PinnedReleaseInfo>,
     /// RFC 3339 session expiration timestamp.
     pub expires_at: String,
     /// Provisioning generation assigned to the session.
     pub boot_epoch: u64,
+}
+
+/// Exact identity of a release pinned as a session's inheritance base.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct PinnedReleaseInfo {
+    /// Base profile namespace.
+    pub boot_profile: String,
+    /// Operator-supplied release identifier.
+    pub group_id: String,
+    /// Process-local version identifier.
+    pub version_id: u64,
+    /// SHA-256 digest binding the exact release.
+    pub manifest_digest: String,
 }
 
 impl fmt::Debug for RegisterSessionResponse {
@@ -524,6 +576,7 @@ impl fmt::Debug for RegisterSessionResponse {
             .field("artifact_token", &"[REDACTED]")
             .field("boot_profile", &self.boot_profile)
             .field("manifest_digest", &self.manifest_digest)
+            .field("base_release", &self.base_release)
             .field("expires_at", &self.expires_at)
             .field("boot_epoch", &self.boot_epoch)
             .finish()
@@ -966,6 +1019,12 @@ mod tests {
             artifact_token: "sensitive-artifact-token".into(),
             boot_profile: "test".into(),
             manifest_digest: None,
+            base_release: Some(PinnedReleaseInfo {
+                boot_profile: "base".into(),
+                group_id: "base-r1".into(),
+                version_id: 7,
+                manifest_digest: "a".repeat(64),
+            }),
             expires_at: "2026-07-23T00:00:00Z".into(),
             boot_epoch: 7,
         };
@@ -973,6 +1032,128 @@ mod tests {
 
         assert!(debug.contains("[REDACTED]"));
         assert!(!debug.contains(&response.artifact_token));
+    }
+
+    #[test]
+    fn inheritance_contract_round_trips_and_older_responses_remain_compatible() {
+        let declaration = ReleaseInheritance {
+            from: "base".into(),
+            names: vec!["boot.efi".into()],
+        };
+        let request = DeployRequest {
+            boot_profile: Some("derived".into()),
+            group_id: "derived-r1".into(),
+            files: vec![DeployFile {
+                name: "kernel".into(),
+                path: "/srv/kernel".into(),
+            }],
+            drain_timeout_ms: None,
+            cutover_policy: CutoverPolicy::PreserveSessions,
+            inherits: Some(declaration.clone()),
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap()["inherits"],
+            serde_json::json!({"from": "base", "names": ["boot.efi"]})
+        );
+        assert!(request.validate().is_ok());
+
+        let response: RegisterSessionResponse = serde_json::from_value(serde_json::json!({
+            "artifact_token": "a".repeat(64),
+            "boot_profile": "derived",
+            "manifest_digest": "b".repeat(64),
+            "base_release": {
+                "boot_profile": "base",
+                "group_id": "base-r1",
+                "version_id": 7,
+                "manifest_digest": "c".repeat(64)
+            },
+            "expires_at": "2026-07-23T00:00:00Z",
+            "boot_epoch": 1
+        }))
+        .unwrap();
+        assert_eq!(response.base_release.as_ref().unwrap().boot_profile, "base");
+
+        let older_response: RegisterSessionResponse = serde_json::from_value(serde_json::json!({
+            "artifact_token": "a".repeat(64),
+            "boot_profile": "default",
+            "manifest_digest": null,
+            "expires_at": "2026-07-23T00:00:00Z",
+            "boot_epoch": 1
+        }))
+        .unwrap();
+        assert_eq!(older_response.base_release, None);
+
+        let group: GroupInfo = serde_json::from_value(serde_json::json!({
+            "boot_profile": "derived",
+            "group_id": "derived-r1",
+            "version_id": 8,
+            "files": [],
+            "created_at": "2026-07-23T00:00:00Z",
+            "manifest_digest": "d".repeat(64),
+            "manifest_signature": null,
+            "inherits": {"from": "base", "names": ["boot.efi"]}
+        }))
+        .unwrap();
+        assert_eq!(group.inherits, Some(declaration));
+
+        let older_group: GroupInfo = serde_json::from_value(serde_json::json!({
+            "boot_profile": "default",
+            "group_id": "release-1",
+            "version_id": 1,
+            "files": [],
+            "created_at": "2026-07-23T00:00:00Z",
+            "manifest_digest": "e".repeat(64),
+            "manifest_signature": null
+        }))
+        .unwrap();
+        assert_eq!(older_group.inherits, None);
+    }
+
+    #[test]
+    fn deployment_rejects_invalid_inheritance_declarations() {
+        let mut request = DeployRequest {
+            boot_profile: Some("derived".into()),
+            group_id: "derived-r1".into(),
+            files: vec![DeployFile {
+                name: "kernel".into(),
+                path: "/srv/kernel".into(),
+            }],
+            drain_timeout_ms: None,
+            cutover_policy: CutoverPolicy::PreserveSessions,
+            inherits: None,
+        };
+        for inherits in [
+            ReleaseInheritance {
+                from: "derived".into(),
+                names: vec!["boot.efi".into()],
+            },
+            ReleaseInheritance {
+                from: "base".into(),
+                names: vec![],
+            },
+            ReleaseInheritance {
+                from: "base".into(),
+                names: vec!["boot.efi".into(), "boot.efi".into()],
+            },
+            ReleaseInheritance {
+                from: "base".into(),
+                names: vec!["../escape".into()],
+            },
+            ReleaseInheritance {
+                from: "base".into(),
+                names: vec!["kernel".into()],
+            },
+            ReleaseInheritance {
+                from: "base".into(),
+                names: vec!["boot.efi".into(); 101],
+            },
+        ] {
+            request.inherits = Some(inherits);
+            assert!(matches!(
+                request.validate(),
+                Err(ControlError::InvalidRequest(_))
+            ));
+        }
     }
 
     #[test]
@@ -1378,6 +1559,7 @@ mod tests {
                     }],
                     drain_timeout_ms: None,
                     cutover_policy: CutoverPolicy::PreserveSessions,
+                    inherits: None,
                 })
                 .await,
             Err(ControlError::RequestTooLarge {

@@ -78,6 +78,7 @@ async fn session_batches_check_each_distinct_group_with_two_bounded_queries() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: Some(pin(&identity)),
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         };
         let mut entries: Vec<_> = (1..=32)
@@ -627,6 +628,7 @@ async fn runtime_fixture(
         boot_epoch: 1,
         artifact_token_hash: Some(Sha256::digest("ab".repeat(32).as_bytes()).into()),
         pinned_boot_chain: None,
+        pinned_base_chain: None,
         expires_at: Instant::now() + Duration::from_secs(300),
     };
     store
@@ -1434,14 +1436,19 @@ async fn offline_reader_recovery_preserves_releases_and_skips_startup_migrations
             assert_eq!(rows.len(), 1);
             assert_eq!(row_text(&rows[0], "files_json").unwrap(), oversized);
             assert_eq!(peer.state_revision().await.unwrap(), revision);
-            assert!(!peer.boot_session_column_exists("boot_epoch").await.unwrap());
+            assert!(
+                !peer
+                    .column_exists("tempest_boot_sessions", "boot_epoch")
+                    .await
+                    .unwrap()
+            );
 
             if !exclusive {
                 let restarted = PersistenceStore::connect(&url).await.unwrap();
                 assert!(restarted.load_version_groups().await.unwrap().is_empty());
                 assert!(
                     restarted
-                        .boot_session_column_exists("boot_epoch")
+                        .column_exists("tempest_boot_sessions", "boot_epoch")
                         .await
                         .unwrap()
                 );
@@ -1659,6 +1666,7 @@ async fn sql_deletion_cas_readers_and_tombstones_are_durable() {
             boot_epoch: 1,
             artifact_token_hash: None,
             pinned_boot_chain: Some(pin(&identity)),
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         };
         let ip = "192.0.2.55".parse().unwrap();
@@ -1747,6 +1755,7 @@ async fn sql_http_body_and_tftp_cancellation_hold_admission_until_actual_finish(
             trace_id: None, boot_profile: "default".into(), client_mac: None, serial: None,
             boot_epoch: 1, artifact_token_hash: Some(Sha256::digest(token.as_bytes()).into()),
             pinned_boot_chain: Some(BootChainPin { boot_profile: "default".into(), group_id: first.group_id.clone(), version_id: first.version_id, manifest_digest: first.manifest.manifest_digest.clone() }),
+            pinned_base_chain: None,
             expires_at: Instant::now() + Duration::from_secs(300),
         };
         store.persist_boot_session(ip, &entry).await.unwrap();
@@ -2327,6 +2336,7 @@ async fn active_and_live_session_checks_use_durable_state_but_readers_never_expi
                     boot_epoch: 1,
                     artifact_token_hash: None,
                     pinned_boot_chain: Some(pin(&identity)),
+                    pinned_base_chain: None,
                     expires_at: Instant::now() + Duration::from_secs(300),
                 },
             )

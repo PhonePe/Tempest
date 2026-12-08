@@ -34,7 +34,7 @@ use crate::features::bandwidth_governor::{self, BandwidthGovernor};
 use crate::features::boot_phase::{PhaseClassifier, TransferProfile};
 use crate::features::dscp::DscpManager;
 use crate::features::versioning::{
-    BootChainPin, DEFAULT_BOOT_PROFILE, VersionStore, is_valid_boot_profile,
+    ActiveReleasePins, BootChainPin, DEFAULT_BOOT_PROFILE, VersionStore, is_valid_boot_profile,
 };
 use crate::persistence::PersistenceStore;
 use crate::protocol::options::{
@@ -295,6 +295,9 @@ pub struct BootSessionEntry {
     pub artifact_token_hash: Option<[u8; 32]>,
     /// Release fixed by the session's first managed artifact resolution.
     pub pinned_boot_chain: Option<BootChainPin>,
+    /// Base-profile release pinned atomically with `pinned_boot_chain` when that
+    /// release declares `inherits`; only the declared names resolve here.
+    pub pinned_base_chain: Option<BootChainPin>,
     /// Wall-clock deadline after which this entry is discarded during cleanup.
     pub expires_at: Instant,
 }
@@ -524,9 +527,7 @@ impl ServerState {
     /// Inserts a boot session and transfers any boot-chain pin to the live map.
     pub(crate) fn insert_boot_session(&self, client_ip: IpAddr, session: BootSessionEntry) {
         let token_hash = session.artifact_token_hash;
-        if let Some(pin) = &session.pinned_boot_chain {
-            self.version_store.pin_boot_chain(pin);
-        }
+        self.pin_session_chains(&session);
         if let Some(previous) = self.boot_sessions.insert(client_ip, session) {
             if let Some(hash) = previous
                 .artifact_token_hash
@@ -534,9 +535,7 @@ impl ServerState {
             {
                 self.http_session_tokens.remove(&hash);
             }
-            if let Some(pin) = &previous.pinned_boot_chain {
-                self.version_store.unpin_boot_chain(pin);
-            }
+            self.unpin_session_chains(&previous);
         }
         if let Some(hash) = token_hash {
             self.http_session_tokens.insert(hash, client_ip);
@@ -558,11 +557,8 @@ impl ServerState {
             .boot_sessions
             .remove_if(&client_ip, predicate)
             .map(|(_, session)| session);
-        if let Some(pin) = session
-            .as_ref()
-            .and_then(|session| session.pinned_boot_chain.as_ref())
-        {
-            self.version_store.unpin_boot_chain(pin);
+        if let Some(session) = &session {
+            self.unpin_session_chains(session);
         }
         if let Some(hash) = session
             .as_ref()
@@ -598,6 +594,7 @@ impl ServerState {
             if let Some(mut current) = self.boot_sessions.get_mut(&client_ip) {
                 if current.artifact_token_hash == session.artifact_token_hash
                     && current.pinned_boot_chain == session.pinned_boot_chain
+                    && current.pinned_base_chain == session.pinned_base_chain
                 {
                     // Refresh identity/TTL without churning unchanged pin and token indexes.
                     *current = session;
@@ -859,12 +856,8 @@ impl ServerState {
         }) {
             return self.resolve_without_boot_session(None, filename);
         }
-        if let Some(pin) = session.pinned_boot_chain {
-            return self.version_store.resolve_file_for_transfer_in_boot_chain(
-                &pin,
-                filename,
-                &self.config.server.root,
-            );
+        if let Some(pin) = &session.pinned_boot_chain {
+            return self.resolve_in_session_chains(&session, pin, filename);
         }
 
         let _guard = self.control_plane_lock.lock().await;
@@ -879,36 +872,36 @@ impl ServerState {
         }) {
             return self.resolve_without_boot_session(None, filename);
         }
-        if let Some(pin) = session.pinned_boot_chain {
-            return self.version_store.resolve_file_for_transfer_in_boot_chain(
-                &pin,
-                filename,
-                &self.config.server.root,
-            );
+        if let Some(pin) = &session.pinned_boot_chain {
+            return self.resolve_in_session_chains(&session, pin, filename);
         }
-        let (mut resolved, pin) = if managed_only {
-            self.version_store
-                .resolve_managed_file_for_transfer_in_profile(
-                    &session.boot_profile,
-                    filename,
-                    &self.config.server.root,
-                )?
-        } else {
-            self.version_store
-                .resolve_file_for_transfer_in_profile_with_boot_chain(
-                    &session.boot_profile,
-                    filename,
-                    &self.config.server.root,
-                )?
+        // The profile release and its inheritance base come from one snapshot,
+        // selected under the control lock and pinned together below.
+        let (mut resolved, pins) = self.version_store.resolve_active_file_with_pins(
+            &session.boot_profile,
+            filename,
+            &self.config.server.root,
+            !managed_only,
+        )?;
+        let Some(ActiveReleasePins {
+            release: pin,
+            base: base_pin,
+        }) = pins
+        else {
+            return Ok(resolved);
         };
-        let Some(pin) = pin else { return Ok(resolved) };
         // Cancellation during durable pinning must also release the transfer pin.
         let version_guard =
             PinnedVersionGuard::new(&self.version_store, resolved.pinned_version.take());
         let claimed = match &self.persistence {
             Some(store) => {
                 store
-                    .pin_boot_session(client_ip, session.boot_epoch, &pin)
+                    .pin_boot_session_with_base(
+                        client_ip,
+                        session.boot_epoch,
+                        &pin,
+                        base_pin.as_ref(),
+                    )
                     .await?
             }
             None => true,
@@ -932,9 +925,49 @@ impl ServerState {
             ));
         }
         self.version_store.pin_boot_chain(&pin);
-        current.unwrap().pinned_boot_chain = Some(pin);
+        if let Some(base_pin) = &base_pin {
+            self.version_store.pin_base_boot_chain(base_pin);
+        }
+        let mut current = current.unwrap();
+        current.pinned_boot_chain = Some(pin);
+        current.pinned_base_chain = base_pin;
         resolved.pinned_version = version_guard.hand_off();
         Ok(resolved)
+    }
+
+    /// Adds the live references held by one boot session's release and base pins.
+    fn pin_session_chains(&self, session: &BootSessionEntry) {
+        if let Some(pin) = &session.pinned_boot_chain {
+            self.version_store.pin_boot_chain(pin);
+        }
+        if let Some(pin) = &session.pinned_base_chain {
+            self.version_store.pin_base_boot_chain(pin);
+        }
+    }
+
+    /// Releases the live references held by one boot session's release and base pins.
+    fn unpin_session_chains(&self, session: &BootSessionEntry) {
+        if let Some(pin) = &session.pinned_boot_chain {
+            self.version_store.unpin_boot_chain(pin);
+        }
+        if let Some(pin) = &session.pinned_base_chain {
+            self.version_store.unpin_base_boot_chain(pin);
+        }
+    }
+
+    /// Resolves within a pinned session release, then declared names in its pinned base.
+    fn resolve_in_session_chains(
+        &self,
+        session: &BootSessionEntry,
+        pin: &BootChainPin,
+        filename: &str,
+    ) -> Result<crate::features::versioning::ResolvedFile, TempestError> {
+        self.version_store.resolve_file_for_transfer_in_boot_chains(
+            pin,
+            session.pinned_base_chain.as_ref(),
+            filename,
+            &self.config.server.root,
+        )
     }
 
     /// Uses a managed fallback profile or rejects requests requiring an active session.
@@ -2341,6 +2374,7 @@ async fn handle_rrq(
             manifest_digest: boot_chain.map(|pin| pin.manifest_digest.clone()),
             phase: phase_for_logging.as_str().to_string(),
             transport: TRANSPORT_TFTP.to_string(),
+            served_from_profile: boot_chain.map(|pin| pin.boot_profile.clone()),
         };
         let record = AuditRecord {
             client_ip: client_addr.ip().to_string(),
@@ -2548,5 +2582,7 @@ async fn record_terminal_audit(
     Ok(())
 }
 
+#[cfg(test)]
+mod inheritance_tests;
 #[cfg(test)]
 mod tests;

@@ -171,6 +171,189 @@ pub struct ManifestArtifact {
     pub size: u64,
 }
 
+/// Maximum number of names one release may inherit from its base profile.
+pub const MAX_INHERITED_NAMES: usize = 100;
+
+/// Explicit declaration that a release resolves selected names from a base profile.
+///
+/// Only `names` resolve from the base profile's release; every other name that
+/// is not a member of the declaring release fails closed. The base must be a
+/// different profile whose active release does not itself inherit (one level),
+/// and a declared name must not also be one of the declaring release's files.
+/// The declaration is part of the authenticated manifest payload, so it cannot
+/// change without changing the manifest digest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ReleaseInheritance {
+    /// Base boot profile whose pinned release supplies the declared names.
+    pub from: String,
+    /// Canonical (sorted, unique) logical names resolved from the base release.
+    pub names: Vec<String>,
+}
+
+impl ReleaseInheritance {
+    /// Validates a declaration and returns its canonical (sorted) form.
+    ///
+    /// # Errors
+    ///
+    /// Returns a version error for an invalid base profile, an empty, oversized,
+    /// or duplicate name list, or a name that is not a safe relative path.
+    pub fn new(from: impl Into<String>, names: Vec<String>) -> Result<Self, TempestError> {
+        let mut inheritance = Self {
+            from: from.into(),
+            names,
+        };
+        inheritance.names.sort();
+        inheritance.validate()?;
+        Ok(inheritance)
+    }
+
+    /// Checks the canonical form used inside authenticated manifests.
+    fn validate(&self) -> Result<(), TempestError> {
+        if !is_valid_boot_profile(&self.from) {
+            return Err(TempestError::Version(
+                "Invalid inherits.from boot profile".into(),
+            ));
+        }
+        if self.names.is_empty() || self.names.len() > MAX_INHERITED_NAMES {
+            return Err(TempestError::Version(format!(
+                "inherits.names must list 1-{MAX_INHERITED_NAMES} artifacts"
+            )));
+        }
+        if self.names.iter().any(|name| !is_valid_logical_name(name)) {
+            return Err(TempestError::Version(
+                "inherits.names must be safe relative artifact names".into(),
+            ));
+        }
+        if self.names.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(TempestError::Version(
+                "inherits.names must be unique".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns whether `name` is declared for resolution from the base release.
+    pub fn declares(&self, name: &str) -> bool {
+        self.names
+            .binary_search_by(|candidate| candidate.as_str().cmp(name))
+            .is_ok()
+    }
+
+    /// Rejects declarations that cannot belong to `boot_profile`'s release of `own_names`.
+    pub(crate) fn validate_for_release<'a>(
+        &self,
+        boot_profile: &str,
+        mut own_names: impl Iterator<Item = &'a str>,
+    ) -> Result<(), TempestError> {
+        self.validate()?;
+        if self.from == boot_profile {
+            return Err(TempestError::Version(
+                "A release cannot inherit from its own boot profile".into(),
+            ));
+        }
+        if let Some(name) = own_names.find(|name| self.declares(name)) {
+            return Err(TempestError::Version(format!(
+                "Inherited name is also a release file: {name}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Membership and declaration of one profile's active release.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ActiveReleaseFacts {
+    pub(crate) names: HashSet<String>,
+    pub(crate) inherits: Option<ReleaseInheritance>,
+}
+
+/// Message prefix identifying conflicts raised by release-inheritance checks.
+pub(crate) const INHERITANCE_CONFLICT: &str = "release inheritance: ";
+
+/// Builds an operator-visible inheritance conflict.
+pub(crate) fn inheritance_conflict(message: String) -> TempestError {
+    TempestError::Conflict(format!("{INHERITANCE_CONFLICT}{message}"))
+}
+
+/// Returns the operator-visible message of an inheritance conflict.
+pub(crate) fn inheritance_conflict_message(error: &TempestError) -> Option<&str> {
+    match error {
+        TempestError::Conflict(message) if message.starts_with(INHERITANCE_CONFLICT) => {
+            Some(message)
+        }
+        _ => None,
+    }
+}
+
+/// Validates the inheritance edges touched by changing `boot_profile`'s active release.
+///
+/// `next` is the incoming release's file names and declaration, or `None` for
+/// withdrawal. `active` holds every other profile's currently active release;
+/// any entry for `boot_profile` itself is ignored. Returns a conflict when the
+/// transition would leave a declared name unresolvable or create a second level.
+pub(crate) fn check_inheritance_transition(
+    boot_profile: &str,
+    next: Option<(&HashSet<String>, Option<&ReleaseInheritance>)>,
+    active: &HashMap<String, ActiveReleaseFacts>,
+) -> Result<(), TempestError> {
+    if let Some((names, Some(inherits))) = next {
+        inherits.validate_for_release(boot_profile, names.iter().map(String::as_str))?;
+        let base = active.get(&inherits.from).ok_or_else(|| {
+            inheritance_conflict(format!(
+                "inheritance base profile {} has no active release",
+                inherits.from
+            ))
+        })?;
+        if base.inherits.is_some() {
+            return Err(inheritance_conflict(format!(
+                "inheritance base profile {} itself inherits; only one level is allowed",
+                inherits.from
+            )));
+        }
+        if let Some(name) = inherits
+            .names
+            .iter()
+            .find(|name| !base.names.contains(*name))
+        {
+            return Err(inheritance_conflict(format!(
+                "inheritance base profile {} does not provide {name}",
+                inherits.from
+            )));
+        }
+    }
+    let mut dependents: Vec<_> = active
+        .iter()
+        .filter(|(profile, facts)| {
+            profile.as_str() != boot_profile
+                && facts
+                    .inherits
+                    .as_ref()
+                    .is_some_and(|inherits| inherits.from == boot_profile)
+        })
+        .collect();
+    dependents.sort_by(|left, right| left.0.cmp(right.0));
+    for (dependent, facts) in dependents {
+        let inherited = facts.inherits.as_ref().expect("filtered on inherits");
+        let Some((names, declaration)) = next else {
+            return Err(inheritance_conflict(format!(
+                "active release of profile {dependent} inherits from {boot_profile}"
+            )));
+        };
+        if declaration.is_some() {
+            return Err(inheritance_conflict(format!(
+                "profile {boot_profile} cannot inherit while profile {dependent} inherits from it"
+            )));
+        }
+        if let Some(name) = inherited.names.iter().find(|name| !names.contains(*name)) {
+            return Err(inheritance_conflict(format!(
+                "release would drop {name}, inherited by active profile {dependent}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Canonical serializable fields used to authenticate a release manifest.
 #[derive(Debug, Serialize)]
 struct ManifestPayload<'a> {
@@ -179,6 +362,9 @@ struct ManifestPayload<'a> {
     version_id: VersionId,
     created_at: String,
     artifacts: &'a [ManifestArtifact],
+    /// Omitted when absent so pre-inheritance manifest digests stay unchanged.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inherits: Option<&'a ReleaseInheritance>,
 }
 
 /// Signed identity for a coordinated boot release.
@@ -195,6 +381,8 @@ pub struct BootChainManifest {
     pub created_at: jiff::Timestamp,
     /// Ordered release artifact metadata included in the authenticated payload.
     pub artifacts: Vec<ManifestArtifact>,
+    /// Optional explicit inheritance declaration included in the authenticated payload.
+    pub inherits: Option<ReleaseInheritance>,
     /// Lowercase hexadecimal SHA-256 digest of the canonical JSON payload.
     pub manifest_digest: String,
     /// Optional hex-encoded Ed25519 signature over the canonical JSON payload.
@@ -209,6 +397,7 @@ impl BootChainManifest {
         version_id: VersionId,
         created_at: jiff::Timestamp,
         artifacts: &[ManifestArtifact],
+        inherits: Option<&ReleaseInheritance>,
     ) -> Result<Vec<u8>, TempestError> {
         let payload = ManifestPayload {
             boot_profile,
@@ -216,6 +405,7 @@ impl BootChainManifest {
             version_id,
             created_at: crate::timestamp::to_rfc3339(created_at),
             artifacts,
+            inherits,
         };
 
         serde_json::to_vec(&payload)
@@ -230,6 +420,7 @@ impl BootChainManifest {
             self.version_id,
             self.created_at,
             &self.artifacts,
+            self.inherits.as_ref(),
         )
     }
 
@@ -291,6 +482,15 @@ pub struct VersionGroup {
     pub manifest: BootChainManifest,
 }
 
+impl VersionGroup {
+    /// Returns this release's own artifact for `logical_name`, if it has one.
+    fn member(&self, logical_name: &str) -> Option<&FileVersion> {
+        self.files
+            .iter()
+            .find(|file| file.logical_name == logical_name)
+    }
+}
+
 /// Blocks replacement versions while a profile cutover drains selected pins.
 #[derive(Debug, Clone)]
 struct CutoverGate {
@@ -304,6 +504,17 @@ struct ActiveReleaseState {
     versions: HashMap<VersionKey, FileVersion>,
     chains: HashMap<String, BootChainPin>,
     owned_names: HashSet<VersionKey>,
+    /// Inheritance declared by each profile's active release.
+    inherits: HashMap<String, ReleaseInheritance>,
+}
+
+/// Active release identity of a profile plus its active inheritance base, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveReleasePins {
+    /// The profile's own active release.
+    pub release: BootChainPin,
+    /// Active release of the base profile when `release` declares `inherits`.
+    pub base: Option<BootChainPin>,
 }
 
 /// Owns release snapshots, history, transfer pins, and boot-session pins.
@@ -318,6 +529,8 @@ pub struct VersionStore {
     pinned_versions: DashMap<(String, String, VersionId), usize>,
     /// Reference counts for releases pinned by live boot sessions.
     pinned_boot_chains: DashMap<String, usize>,
+    /// Subset of `pinned_boot_chains` held as another profile's inheritance base.
+    base_pinned_boot_chains: DashMap<String, usize>,
     /// Wakes cutovers after any relevant pin count decreases.
     pin_notify: Notify,
     /// Versions that are draining during a release cutover, keyed by boot profile.
@@ -472,6 +685,7 @@ impl VersionStore {
             validated_persistent_groups: Mutex::new(None),
             pinned_versions: DashMap::new(),
             pinned_boot_chains: DashMap::new(),
+            base_pinned_boot_chains: DashMap::new(),
             pin_notify: Notify::new(),
             cutover_gates: RwLock::new(HashMap::new()),
             next_version: std::sync::atomic::AtomicU64::new(1),
@@ -582,6 +796,24 @@ impl VersionStore {
         root: &Path,
         allow_direct: bool,
     ) -> Result<(ResolvedFile, Option<BootChainPin>), TempestError> {
+        self.resolve_active_file_with_pins(boot_profile, filename, root, allow_direct)
+            .map(|(resolved, pins)| (resolved, pins.map(|pins| pins.release)))
+    }
+
+    /// Resolves in a profile's active release and returns both release identities.
+    ///
+    /// Names declared in the active release's `inherits` resolve from the base
+    /// profile's active release in the same atomic snapshot; the returned
+    /// [`ResolvedFile::boot_chain`] identifies the serving release, while
+    /// [`ActiveReleasePins`] identifies the profile release and its base for
+    /// session pinning. An inherited name absent from the base fails closed.
+    pub(crate) fn resolve_active_file_with_pins(
+        &self,
+        boot_profile: &str,
+        filename: &str,
+        root: &Path,
+        allow_direct: bool,
+    ) -> Result<(ResolvedFile, Option<ActiveReleasePins>), TempestError> {
         let boot_profile = normalize_boot_profile(Some(boot_profile))?;
         if filename.len() > 1024 || !is_canonical_artifact_name(filename) {
             let reason = if filename.len() > 1024 {
@@ -604,13 +836,23 @@ impl VersionStore {
         }
 
         let gates = self.cutover_gates.read();
-        let key = VersionKey::new(boot_profile, filename);
+        let inherits = active.inherits.get(boot_profile);
+        // Names declared as inherited are served by the base profile's release.
+        let serving_profile = match inherits {
+            Some(inherits) if inherits.declares(filename) => inherits.from.as_str(),
+            _ => boot_profile,
+        };
+        let serving_key = VersionKey::new(serving_profile, filename);
 
-        if let Some(version) = active.versions.get(&key) {
+        if let Some(version) = active.versions.get(&serving_key) {
+            // A base cutover gate also blocks new bindings to the outgoing base, and the
+            // profile's own gate blocks inherited names that would pin its outgoing release.
             if gates
-                .get(boot_profile)
-                .and_then(|g| g.blocked_versions.get(&key))
+                .get(serving_profile)
+                .and_then(|g| g.blocked_versions.get(&serving_key))
                 .is_some_and(|blocked_version_id| *blocked_version_id == version.version_id)
+                || inherits.is_some_and(|inherits| gates.contains_key(&inherits.from))
+                || (serving_profile != boot_profile && gates.contains_key(boot_profile))
             {
                 return Err(TempestError::Protocol(
                     crate::error::ProtocolError::AccessViolation(
@@ -619,13 +861,19 @@ impl VersionStore {
                 ));
             }
 
-            let boot_chain = Some(active.chains.get(boot_profile).cloned().ok_or_else(|| {
-                TempestError::Version(format!(
-                    "Active release identity missing for profile {boot_profile}"
-                ))
-            })?);
+            let active_chain = |profile: &str| {
+                active.chains.get(profile).cloned().ok_or_else(|| {
+                    TempestError::Version(format!(
+                        "Active release identity missing for profile {profile}"
+                    ))
+                })
+            };
+            let release = active_chain(boot_profile)?;
+            // Without an active base only inherited names are affected; they fail closed.
+            let base = inherits.and_then(|inherits| active.chains.get(&inherits.from).cloned());
+            let boot_chain = Some(active_chain(serving_profile)?);
             // Validate identity before acquiring the caller-owned transfer pin.
-            self.pin_version(boot_profile, filename, version.version_id);
+            self.pin_version(serving_profile, filename, version.version_id);
             return Ok((
                 ResolvedFile {
                     durable_reader: None,
@@ -638,13 +886,16 @@ impl VersionStore {
                         size: version.size,
                     }),
                     content_hash: Some(version.content_hash.clone()),
-                    boot_chain: boot_chain.clone(),
+                    boot_chain,
                 },
-                boot_chain,
+                Some(ActiveReleasePins { release, base }),
             ));
         }
 
-        if !allow_direct || active.owned_names.contains(&key) {
+        if !allow_direct
+            || serving_profile != boot_profile
+            || active.owned_names.contains(&serving_key)
+        {
             return Err(TempestError::Protocol(
                 crate::error::ProtocolError::FileNotFound(filename.to_string()),
             ));
@@ -663,9 +914,28 @@ impl VersionStore {
         &self,
         pin: &BootChainPin,
         filename: &str,
+        root: &Path,
+    ) -> Result<ResolvedFile, TempestError> {
+        self.resolve_file_for_transfer_in_boot_chains(pin, None, filename, root)
+    }
+
+    /// Resolves within a session's pinned release and, for declared names, its pinned base.
+    ///
+    /// Members of `pin` resolve there. A name absent from `pin` resolves in
+    /// `base` only when `pin`'s manifest declares it in `inherits` and `base`
+    /// belongs to the declared base profile; every other name fails closed.
+    /// Both identities must already be pinned by the caller's boot session. The
+    /// returned [`ResolvedFile::boot_chain`] is the release that actually
+    /// supplied the artifact. No unmanaged fallback is permitted, and the
+    /// caller owns the returned artifact pin.
+    pub fn resolve_file_for_transfer_in_boot_chains(
+        &self,
+        pin: &BootChainPin,
+        base: Option<&BootChainPin>,
+        filename: &str,
         _root: &Path,
     ) -> Result<ResolvedFile, TempestError> {
-        let boot_profile = normalize_boot_profile(Some(&pin.boot_profile))?;
+        normalize_boot_profile(Some(&pin.boot_profile))?;
         if filename.len() > 1024 || !is_canonical_artifact_name(filename) {
             let reason = if filename.len() > 1024 {
                 "filename too long"
@@ -678,45 +948,45 @@ impl VersionStore {
         }
 
         let groups = self.groups.read();
-        let group = groups
-            .iter()
-            .find(|group| {
-                group.boot_profile == boot_profile
-                    && group.group_id == pin.group_id
-                    && group.version_id == pin.version_id
-                    && group.manifest.manifest_digest == pin.manifest_digest
-            })
-            .ok_or_else(|| {
-                TempestError::Version(format!(
-                    "Pinned boot chain not found for profile {} group {} version {}",
-                    pin.boot_profile, pin.group_id, pin.version_id
-                ))
-            })?;
-
-        if let Some(version) = group
-            .files
-            .iter()
-            .find(|file| file.logical_name == filename)
-        {
-            self.pin_version(boot_profile, filename, version.version_id);
-            return Ok(ResolvedFile {
-                durable_reader: None,
-                path: version.path.clone(),
-                pinned_version: Some(PinnedVersion {
-                    boot_profile: version.boot_profile.clone(),
-                    logical_name: version.logical_name.clone(),
-                    version_id: version.version_id,
-                    content_hash: version.content_hash.clone(),
-                    size: version.size,
-                }),
-                content_hash: Some(version.content_hash.clone()),
-                boot_chain: Some(pin.clone()),
-            });
+        let group = pinned_group(&groups, pin)?;
+        if let Some(file) = group.member(filename) {
+            return Ok(self.pin_member(file, pin));
         }
-
+        let declared_base = base.filter(|base| {
+            group.manifest.inherits.as_ref().is_some_and(|inherits| {
+                inherits.declares(filename) && inherits.from == base.boot_profile
+            })
+        });
+        if let Some(base) = declared_base {
+            if let Some(file) = pinned_group(&groups, base)?.member(filename) {
+                return Ok(self.pin_member(file, base));
+            }
+        }
         Err(TempestError::Protocol(
             crate::error::ProtocolError::FileNotFound(filename.to_string()),
         ))
+    }
+
+    /// Pins one member of a pinned release and describes it as the resolved artifact.
+    fn pin_member(&self, version: &FileVersion, pin: &BootChainPin) -> ResolvedFile {
+        self.pin_version(
+            &version.boot_profile,
+            &version.logical_name,
+            version.version_id,
+        );
+        ResolvedFile {
+            durable_reader: None,
+            path: version.path.clone(),
+            pinned_version: Some(PinnedVersion {
+                boot_profile: version.boot_profile.clone(),
+                logical_name: version.logical_name.clone(),
+                version_id: version.version_id,
+                content_hash: version.content_hash.clone(),
+                size: version.size,
+            }),
+            content_hash: Some(version.content_hash.clone()),
+            boot_chain: Some(pin.clone()),
+        }
     }
 
     /// Returns the fully active release identity for a profile.
@@ -742,6 +1012,41 @@ impl VersionStore {
             .chains
             .get(boot_profile)
             .cloned())
+    }
+
+    /// Returns a profile's active release and its active inheritance base atomically.
+    ///
+    /// Both identities come from one published snapshot, so a session that pins
+    /// them observes a release pair that satisfied activation checks together.
+    ///
+    /// # Errors
+    ///
+    /// Returns an access violation while the profile or its inheritance base
+    /// profile has a cutover gate.
+    pub fn active_release_pins(
+        &self,
+        boot_profile: &str,
+    ) -> Result<Option<ActiveReleasePins>, TempestError> {
+        let boot_profile = normalize_boot_profile(Some(boot_profile))?;
+        let gates = self.cutover_gates.read();
+        let cutover = || {
+            TempestError::Protocol(crate::error::ProtocolError::AccessViolation(
+                "release cutover in progress".to_string(),
+            ))
+        };
+        if gates.contains_key(boot_profile) {
+            return Err(cutover());
+        }
+        let active = self.active_releases.load();
+        let Some(release) = active.chains.get(boot_profile).cloned() else {
+            return Ok(None);
+        };
+        let inherits = active.inherits.get(boot_profile);
+        if inherits.is_some_and(|inherits| gates.contains_key(&inherits.from)) {
+            return Err(cutover());
+        }
+        let base = inherits.and_then(|inherits| active.chains.get(&inherits.from).cloned());
+        Ok(Some(ActiveReleasePins { release, base }))
     }
 
     /// Returns whether new bindings are gated for `boot_profile` during cutover.
@@ -772,17 +1077,118 @@ impl VersionStore {
     }
 
     /// Atomically removes all active mappings for a profile without deleting history.
+    ///
+    /// # Errors
+    ///
+    /// Returns a conflict while another profile's active release inherits from
+    /// `boot_profile`.
     pub fn withdraw_profile(&self, boot_profile: &str) -> Result<(), TempestError> {
         let boot_profile = normalize_boot_profile(Some(boot_profile))?;
         // The groups lock is also the release-snapshot serialization lock.
-        let _groups = self.groups.write();
+        let groups = self.groups.write();
         let active = self.active_releases.load();
+        self.check_withdrawal_inheritance(boot_profile, &groups, &active)?;
         let mut next = (**active).clone();
         next.versions
             .retain(|key, _| key.boot_profile != boot_profile);
         next.chains.remove(boot_profile);
+        next.inherits.remove(boot_profile);
         self.active_releases.store(Arc::new(next));
         Ok(())
+    }
+
+    /// Checks that withdrawing `boot_profile` leaves every declared inheritance resolvable.
+    pub(crate) fn ensure_withdrawal_inheritance(
+        &self,
+        boot_profile: &str,
+    ) -> Result<(), TempestError> {
+        let boot_profile = normalize_boot_profile(Some(boot_profile))?;
+        let groups = self.groups.read();
+        let active = self.active_releases.load();
+        self.check_withdrawal_inheritance(boot_profile, &groups, &active)
+    }
+
+    /// Refuses withdrawal while dependents are active or sessions pin the release as a base.
+    fn check_withdrawal_inheritance(
+        &self,
+        boot_profile: &str,
+        groups: &[VersionGroup],
+        active: &ActiveReleaseState,
+    ) -> Result<(), TempestError> {
+        check_inheritance_transition(
+            boot_profile,
+            None,
+            &Self::active_release_facts(groups, active),
+        )?;
+        let pinned = active
+            .chains
+            .get(boot_profile)
+            .map_or(0, |pin| self.base_pinned_boot_chain_count(pin));
+        if pinned > 0 {
+            return Err(inheritance_conflict(format!(
+                "active release of profile {boot_profile} is pinned as an inheritance base by {pinned} live session(s)"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checks that activating `group` satisfies inheritance with current active releases.
+    ///
+    /// # Errors
+    ///
+    /// Returns a version error for a malformed declaration and a conflict when
+    /// the base is missing, inherits itself, lacks a declared name, or when the
+    /// activation would break another active release that inherits from it.
+    pub fn ensure_activation_inheritance(&self, group: &VersionGroup) -> Result<(), TempestError> {
+        let groups = self.groups.read();
+        let active = self.active_releases.load();
+        Self::check_activation_inheritance(&groups, &active, group)
+    }
+
+    fn check_activation_inheritance(
+        groups: &[VersionGroup],
+        active: &ActiveReleaseState,
+        group: &VersionGroup,
+    ) -> Result<(), TempestError> {
+        let names: HashSet<String> = group
+            .files
+            .iter()
+            .map(|file| file.logical_name.clone())
+            .collect();
+        check_inheritance_transition(
+            &group.boot_profile,
+            Some((&names, group.manifest.inherits.as_ref())),
+            &Self::active_release_facts(groups, active),
+        )
+    }
+
+    /// Builds membership facts for every profile's active release.
+    fn active_release_facts(
+        groups: &[VersionGroup],
+        active: &ActiveReleaseState,
+    ) -> HashMap<String, ActiveReleaseFacts> {
+        active
+            .chains
+            .iter()
+            .filter_map(|(profile, pin)| {
+                let group = groups.iter().find(|group| {
+                    group.boot_profile == *profile
+                        && group.group_id == pin.group_id
+                        && group.manifest.manifest_digest == pin.manifest_digest
+                })?;
+                Some((
+                    profile.clone(),
+                    ActiveReleaseFacts {
+                        names: group
+                            .files
+                            .iter()
+                            .map(|file| file.logical_name.clone())
+                            .collect(),
+                        inherits: group.manifest.inherits.clone(),
+                    },
+                ))
+            })
+            .collect()
     }
 
     /// Lists older groups in reverse chronological order before `before_version`.
@@ -963,21 +1369,35 @@ impl VersionStore {
 
     /// Releases one boot-session reference to a release manifest.
     pub fn unpin_boot_chain(&self, pin: &BootChainPin) {
-        let mut changed = false;
-        if let dashmap::mapref::entry::Entry::Occupied(mut entry) =
-            self.pinned_boot_chains.entry(pin.manifest_digest.clone())
-        {
-            if *entry.get() > 1 {
-                *entry.get_mut() -= 1;
-                changed = true;
-            } else {
-                entry.remove();
-                changed = true;
-            }
-        }
-        if changed {
+        if decrement_count(&self.pinned_boot_chains, &pin.manifest_digest) {
             self.pin_notify.notify_waiters();
         }
+    }
+
+    /// Adds a live boot-session reference to a release held as an inheritance base.
+    ///
+    /// Base pins count exactly like direct pins for drain and deletion, and
+    /// additionally block withdrawal of the base profile's release.
+    pub fn pin_base_boot_chain(&self, pin: &BootChainPin) {
+        self.base_pinned_boot_chains
+            .entry(pin.manifest_digest.clone())
+            .and_modify(|count| *count += 1)
+            .or_insert(1);
+        self.pin_boot_chain(pin);
+    }
+
+    /// Releases one boot-session reference to a release held as an inheritance base.
+    pub fn unpin_base_boot_chain(&self, pin: &BootChainPin) {
+        decrement_count(&self.base_pinned_boot_chains, &pin.manifest_digest);
+        self.unpin_boot_chain(pin);
+    }
+
+    /// Returns the number of live sessions holding this manifest as their inheritance base.
+    pub fn base_pinned_boot_chain_count(&self, pin: &BootChainPin) -> usize {
+        self.base_pinned_boot_chains
+            .get(&pin.manifest_digest)
+            .map(|count| *count)
+            .unwrap_or(0)
     }
 
     /// Returns the number of live session references to this manifest digest.
@@ -1006,7 +1426,22 @@ impl VersionStore {
         group_id: String,
         files: Vec<(String, PathBuf)>,
     ) -> Result<VersionGroup, TempestError> {
-        let group = self.prepare_group(&boot_profile, group_id, files)?;
+        self.atomic_switch_for_profile_with_inheritance(boot_profile, group_id, files, None)
+    }
+
+    /// Like [`Self::atomic_switch_for_profile`], declaring explicit release inheritance.
+    ///
+    /// `inherits` becomes part of the authenticated manifest. Activation fails
+    /// unless the base profile has an active, non-inheriting release containing
+    /// every declared name, and no declared name is also one of `files`.
+    pub fn atomic_switch_for_profile_with_inheritance(
+        &self,
+        boot_profile: String,
+        group_id: String,
+        files: Vec<(String, PathBuf)>,
+        inherits: Option<ReleaseInheritance>,
+    ) -> Result<VersionGroup, TempestError> {
+        let group = self.prepare_group_inner(None, &boot_profile, group_id, files, inherits)?;
         self.activate_group(group.clone())?;
 
         info!(
@@ -1014,6 +1449,8 @@ impl VersionStore {
             group_id = %group.group_id,
             version_id = group.version_id,
             file_count = group.files.len(),
+            inherits_from = group.manifest.inherits.as_ref().map(|inherits| inherits.from.as_str()),
+            inherited_names = ?group.manifest.inherits.as_ref().map(|inherits| &inherits.names),
             "Atomic version switch completed"
         );
 
@@ -1161,6 +1598,8 @@ impl VersionStore {
             group_id = %group.group_id,
             version_id = group.version_id,
             file_count = group.files.len(),
+            inherits_from = group.manifest.inherits.as_ref().map(|inherits| inherits.from.as_str()),
+            inherited_names = ?group.manifest.inherits.as_ref().map(|inherits| &inherits.names),
             "Drain-gated version switch completed"
         );
 
@@ -1179,7 +1618,7 @@ impl VersionStore {
         group_id: String,
         files: Vec<(String, PathBuf)>,
     ) -> Result<VersionGroup, TempestError> {
-        self.prepare_group_inner(None, boot_profile, group_id, files)
+        self.prepare_group_inner(None, boot_profile, group_id, files, None)
     }
 
     /// Validates and hashes release files through one capability-confined open.
@@ -1189,8 +1628,9 @@ impl VersionStore {
         boot_profile: &str,
         group_id: String,
         files: Vec<(String, PathBuf)>,
+        inherits: Option<ReleaseInheritance>,
     ) -> Result<VersionGroup, TempestError> {
-        self.prepare_group_inner(Some(artifact_root), boot_profile, group_id, files)
+        self.prepare_group_inner(Some(artifact_root), boot_profile, group_id, files, inherits)
     }
 
     fn prepare_group_inner(
@@ -1199,6 +1639,7 @@ impl VersionStore {
         boot_profile: &str,
         group_id: String,
         files: Vec<(String, PathBuf)>,
+        inherits: Option<ReleaseInheritance>,
     ) -> Result<VersionGroup, TempestError> {
         let boot_profile = normalize_boot_profile(Some(boot_profile))?.to_string();
         if files.is_empty() {
@@ -1221,6 +1662,9 @@ impl VersionStore {
             return Err(TempestError::Version(format!(
                 "Duplicate logical artifact name: {name}"
             )));
+        }
+        if let Some(inherits) = &inherits {
+            inherits.validate_for_release(&boot_profile, names.iter().map(|name| name.as_str()))?;
         }
         // A retained group identifier must never acquire a second manifest.
         {
@@ -1266,6 +1710,7 @@ impl VersionStore {
             version_id,
             created_at,
             &file_versions,
+            inherits,
         )?;
 
         let group = VersionGroup {
@@ -1296,7 +1741,14 @@ impl VersionStore {
         self.check_group_capacity(&groups, &group)?;
 
         let old = self.active_releases.load();
+        Self::check_activation_inheritance(&groups, &old, &group)?;
         let mut next = (**old).clone();
+        match &group.manifest.inherits {
+            Some(inherits) => next
+                .inherits
+                .insert(group.boot_profile.clone(), inherits.clone()),
+            None => next.inherits.remove(&group.boot_profile),
+        };
         next.versions
             .retain(|key, _| key.boot_profile != group.boot_profile);
         for file_version in &group.files {
@@ -1434,22 +1886,36 @@ impl VersionStore {
     }
 
     /// Reserves the profile cutover gate for an already verified rollback.
+    ///
+    /// Inheritance is checked here and asserted in debug builds at activation, so
+    /// callers must hold `ServerState::control_plane_lock` until the reservation is
+    /// activated or dropped.
     pub(crate) fn reserve_verified_rollback(
         &self,
         rollback: VerifiedRollback,
     ) -> Result<VerifiedRollbackReservation<'_>, TempestError> {
         self.begin_cutover_gate(&rollback.0)?;
-        let retained = self.groups.read().iter().any(|group| {
+        let groups = self.groups.read();
+        let retained = groups.iter().any(|group| {
             group.boot_profile == rollback.0.boot_profile
                 && group.group_id == rollback.0.group_id
                 && group.version_id == rollback.0.version_id
                 && group.manifest.manifest_digest == rollback.0.manifest.manifest_digest
         });
         if !retained {
+            drop(groups);
             self.clear_cutover_gate(&rollback.0.boot_profile, &rollback.0.group_id);
             return Err(TempestError::Conflict(
                 "rollback target was pruned while it was being verified".into(),
             ));
+        }
+        // Rollback is an activation: the restored release must satisfy inheritance.
+        let inheritance =
+            Self::check_activation_inheritance(&groups, &self.active_releases.load(), &rollback.0);
+        drop(groups);
+        if let Err(error) = inheritance {
+            self.clear_cutover_gate(&rollback.0.boot_profile, &rollback.0.group_id);
+            return Err(error);
         }
         Ok(VerifiedRollbackReservation {
             store: self,
@@ -1463,9 +1929,14 @@ impl VersionStore {
         let boot_profile = group.boot_profile.clone();
         let group_id = group.group_id.clone();
         // Serialize this swap with coherent control-plane snapshots and pruning.
-        let _groups = self.groups.write();
+        let groups = self.groups.write();
 
         let old = self.active_releases.load();
+        // Reservation checked inheritance; the caller's control lock keeps it valid.
+        debug_assert!(
+            Self::check_activation_inheritance(&groups, &old, &group).is_ok(),
+            "rollback inheritance changed after reservation; hold control_plane_lock"
+        );
         let mut next = (**old).clone();
         next.versions
             .retain(|key, _| key.boot_profile != boot_profile);
@@ -1485,11 +1956,21 @@ impl VersionStore {
                 manifest_digest: group.manifest.manifest_digest.clone(),
             },
         );
+        match &group.manifest.inherits {
+            Some(inherits) => next.inherits.insert(boot_profile.clone(), inherits.clone()),
+            None => next.inherits.remove(&boot_profile),
+        };
         self.active_releases.store(Arc::new(next));
-        drop(_groups);
+        drop(groups);
         self.clear_cutover_gate(&boot_profile, &group_id);
 
-        info!(boot_profile = %boot_profile, group_id = %group_id, "Rolled back to group");
+        info!(
+            boot_profile = %boot_profile,
+            group_id = %group_id,
+            inherits_from = group.manifest.inherits.as_ref().map(|inherits| inherits.from.as_str()),
+            inherited_names = ?group.manifest.inherits.as_ref().map(|inherits| &inherits.names),
+            "Rolled back to group"
+        );
     }
 
     /// Reactivates a historical group after verifying capability-opened bytes.
@@ -1742,6 +2223,7 @@ impl VersionStore {
         }
         let mut active_versions = HashMap::new();
         let mut active_chains = HashMap::new();
+        let mut active_inherits = HashMap::new();
         let mut owned_names = HashSet::new();
         let mut groups = Vec::with_capacity(persisted_groups.len());
         let mut max_version_id = 0;
@@ -1774,6 +2256,9 @@ impl VersionStore {
                         manifest_digest: group.manifest.manifest_digest.clone(),
                     },
                 );
+                if let Some(inherits) = &group.manifest.inherits {
+                    active_inherits.insert(group.boot_profile.clone(), inherits.clone());
+                }
             }
             groups.push(group.clone());
         }
@@ -1784,6 +2269,7 @@ impl VersionStore {
             versions: active_versions,
             chains: active_chains,
             owned_names,
+            inherits: active_inherits,
         }));
         self.next_version.store(
             max_version_id.saturating_add(1).max(1),
@@ -1894,6 +2380,14 @@ impl VersionStore {
             && group.manifest.version_id == group.version_id
             && group.manifest.created_at == group.created_at
             && group.manifest.artifacts == artifacts
+            && group.manifest.inherits.as_ref().is_none_or(|inherits| {
+                inherits
+                    .validate_for_release(
+                        &group.boot_profile,
+                        group.files.iter().map(|file| file.logical_name.as_str()),
+                    )
+                    .is_ok()
+            })
             && group.manifest.verify_digest()?
             && match (
                 group.manifest.signature.is_some(),
@@ -2054,6 +2548,7 @@ impl VersionStore {
         version_id: VersionId,
         created_at: jiff::Timestamp,
         file_versions: &[FileVersion],
+        inherits: Option<ReleaseInheritance>,
     ) -> Result<BootChainManifest, TempestError> {
         if self.require_signed_manifests && self.manifest_signing_key.is_none() {
             return Err(TempestError::Version(
@@ -2076,6 +2571,7 @@ impl VersionStore {
             version_id,
             created_at,
             &artifacts,
+            inherits.as_ref(),
         )?;
         let manifest_digest = hex::encode(Sha256::digest(&payload));
         let signature = self
@@ -2089,10 +2585,45 @@ impl VersionStore {
             version_id,
             created_at,
             artifacts,
+            inherits,
             manifest_digest,
             signature,
         })
     }
+}
+
+/// Finds the retained release matching every component of a session pin.
+fn pinned_group<'a>(
+    groups: &'a [VersionGroup],
+    pin: &BootChainPin,
+) -> Result<&'a VersionGroup, TempestError> {
+    groups
+        .iter()
+        .find(|group| {
+            group.boot_profile == pin.boot_profile
+                && group.group_id == pin.group_id
+                && group.version_id == pin.version_id
+                && group.manifest.manifest_digest == pin.manifest_digest
+        })
+        .ok_or_else(|| {
+            TempestError::Version(format!(
+                "Pinned boot chain not found for profile {} group {} version {}",
+                pin.boot_profile, pin.group_id, pin.version_id
+            ))
+        })
+}
+
+/// Decrements one reference count, removing it at zero; returns whether it existed.
+fn decrement_count(counts: &DashMap<String, usize>, key: &str) -> bool {
+    if let dashmap::mapref::entry::Entry::Occupied(mut entry) = counts.entry(key.to_string()) {
+        if *entry.get() > 1 {
+            *entry.get_mut() -= 1;
+        } else {
+            entry.remove();
+        }
+        return true;
+    }
+    false
 }
 
 /// Produces a stable comparable path even when the final file is absent.
