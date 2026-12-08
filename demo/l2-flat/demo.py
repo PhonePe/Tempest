@@ -21,6 +21,10 @@ TFTP_ROOT = ROOT / "tftpboot"
 DOWNLOADS = ROOT / "downloads"
 BUILD = ROOT / "build"
 UNMANAGED_BOOTSTRAP = "unmanaged-bootstrap.bin"
+# Owns only a kernel; initrd.img is explicitly inherited from ubuntu-focal.
+INHERITING_PROFILE = "focal-minimal"
+INHERITING_GROUP = "focal-minimal-2026-06-14"
+INHERITANCE_BASE_GROUP = "ubuntu-focal-2026-06-14"
 API_PORT = int(os.environ.get("TEMPEST_DEMO_API_PORT", "18080"))
 API = f"http://127.0.0.1:{API_PORT}"
 API_KEY = "tempest-demo-key-2026"
@@ -307,6 +311,10 @@ def seed():
         os.chmod(base, 0o755)
         for artifact in base.iterdir():
             os.chmod(artifact, 0o644)
+    inheriting = TFTP_ROOT / "releases" / INHERITING_PROFILE
+    make_artifact(inheriting / "vmlinuz", f"{INHERITING_PROFILE}:kernel", 256 * 1024)
+    os.chmod(inheriting, 0o755)
+    os.chmod(inheriting / "vmlinuz", 0o644)
     seed_dnsmasq_wiring_artifacts()
     # Readable and integrity-listed, but deliberately absent from every release.
     raw_bootstrap = TFTP_ROOT / UNMANAGED_BOOTSTRAP
@@ -651,6 +659,84 @@ def wait_ipv6_ready(timeout=60):
     raise SystemExit("Tempest IPv6 service did not become ready in time")
 
 
+def inherited_audit_transports():
+    _, data = request("GET", "/api/v1/audit?limit=100")
+    return {
+        entry["delivery"]["transport"]
+        for entry in json.loads(data)
+        if entry.get("file_path") == "initrd.img"
+        and entry.get("boot_profile") == INHERITING_PROFILE
+        and (entry.get("delivery") or {}).get("served_from_profile") == "ubuntu-focal"
+        and entry["delivery"].get("group_id") == INHERITANCE_BASE_GROUP
+    }
+
+
+def validate_release_inheritance():
+    declaration = {"from": "ubuntu-focal", "names": ["initrd.img"]}
+    status, data = request(
+        "POST",
+        "/api/v1/versions/switch",
+        {
+            "boot_profile": INHERITING_PROFILE,
+            "group_id": INHERITING_GROUP,
+            "files": [
+                {
+                    "name": "vmlinuz",
+                    "path": f"/tftpboot/releases/{INHERITING_PROFILE}/vmlinuz",
+                }
+            ],
+            "drain_timeout_ms": 30000,
+            "inherits": declaration,
+        },
+    )
+    if json.loads(data).get("inherits") != declaration:
+        raise SystemExit(f"{INHERITING_PROFILE} deploy did not echo its inheritance: {data}")
+
+    _, data = register_session(INHERITING_PROFILE, "inherit-focal-minimal", new_epoch=True)
+    base = json.loads(data).get("base_release") or {}
+    if (base.get("boot_profile"), base.get("group_id")) != ("ubuntu-focal", INHERITANCE_BASE_GROUP):
+        raise SystemExit(f"registration did not pin the inheritance base: {base}")
+    artifact_token = artifact_token_from_registration(data)
+
+    download("vmlinuz", "vmlinuz-focal-minimal-tftp.bin", f"{INHERITING_PROFILE}:kernel")
+    download("initrd.img", "initrd-focal-minimal-tftp.img", "ubuntu-focal:initrd")
+    http_download(
+        "initrd.img",
+        "initrd-focal-minimal-http.img",
+        "ubuntu-focal:initrd",
+        artifact_token,
+    )
+    # The base provides rootfs.img, but it is not declared, so it never falls through.
+    run([
+        *compose_cmd(), "run", "--rm", "--no-deps", "client",
+        "--file", "rootfs.img",
+        "--output", "/downloads/focal-minimal-rootfs-denied.bin",
+        "--expect-tftp-error", "1",
+    ])
+    status, data = request(
+        "POST",
+        "/api/v1/versions/withdraw",
+        {"boot_profile": "ubuntu-focal", "group_id": INHERITANCE_BASE_GROUP},
+        expected=(409,),
+    )
+    if not data.startswith("release inheritance:"):
+        raise SystemExit(f"base withdrawal was not refused for inheritance: {data}")
+
+    deadline = time.monotonic() + 10
+    while inherited_audit_transports() != {"TFTP", "HTTP"}:
+        if time.monotonic() >= deadline:
+            raise SystemExit(
+                f"audit lacks inherited TFTP and HTTP deliveries: {inherited_audit_transports()}"
+            )
+        time.sleep(0.5)
+    print(
+        f"Validated {INHERITING_PROFILE} inheritance: own kernel, inherited ubuntu-focal "
+        "initrd over TFTP and HTTP, undeclared base name denied, base withdrawal refused, "
+        "audit records the serving profile",
+        flush=True,
+    )
+
+
 def validate_ipv6_flow():
     _, data = register_session(
         "ubuntu-focal",
@@ -923,6 +1009,7 @@ def demo_run():
         rhel9_wiring["option67_marker"],
     )
     http_download("vmlinuz", "vmlinuz-rhel9-http.bin", "rhel9:kernel", artifact_token)
+    validate_release_inheritance()
 
     print("Restarting Tempest to verify profile/version recovery from Postgres", flush=True)
     run([*compose_cmd(), "restart", "tempest"])
@@ -934,12 +1021,16 @@ def demo_run():
     if not isinstance(groups, list):
         raise SystemExit("version group response did not contain a paginated items list")
     recovered_profiles = {group["boot_profile"] for group in groups}
-    expected_profiles = {"default", "ubuntu-focal", "rhel9"}
+    expected_profiles = {"default", "ubuntu-focal", "rhel9", INHERITING_PROFILE}
     if not expected_profiles.issubset(recovered_profiles):
         raise SystemExit(
             f"persistent recovery missing profiles: expected {expected_profiles}, got {recovered_profiles}"
         )
-    print("Recovered default, ubuntu-focal, and rhel9 version groups after restart", flush=True)
+    print(
+        f"Recovered default, ubuntu-focal, rhel9, and {INHERITING_PROFILE} version groups "
+        "after restart",
+        flush=True,
+    )
 
     _, data = register_wired_session(focal_wiring, new_epoch=True)
     artifact_token = artifact_token_from_registration(data)

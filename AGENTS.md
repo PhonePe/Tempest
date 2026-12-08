@@ -147,8 +147,8 @@ Never point tests at production or shared control state.
 [`demo/l2-flat/`](demo/l2-flat/) is the core-plus-SQL integration profile. It
 builds an optimized Linux binary in the pinned Bookworm environment and does not
 link extension providers. It validates TFTP and HTTP delivery, strict manifest
-membership, release cutover, profile/session pinning, audit/metrics, and
-PostgreSQL restart recovery.
+membership, explicit release inheritance, release cutover, profile/session
+pinning, audit/metrics, and PostgreSQL restart recovery.
 
 ```bash
 python3 demo/l2-flat/demo.py check
