@@ -51,7 +51,7 @@ rc-linux-amd64-gnu: RC_IMAGE = $(RC_GNU_BUILDER_IMAGE)
 rc-linux-amd64-gnu: RC_LINKAGE := dynamically linked
 rc-linux-amd64-gnu: RC_RUSTFLAGS := --remap-path-prefix=/work=.
 
-.PHONY: all build rc-linux-amd64 rc-linux-arm64 rc-linux-amd64-gnu test test-v test-filter test-doc test-live bench bench-check doc-check clippy fmt fmt-check license-check license-format check clean install native help test-sql test-sql-all coverage-sql test-uso-kernel msrv openapi-check cross-check fuzz container-check test-salt
+.PHONY: all build rc-linux-amd64 rc-linux-arm64 rc-linux-amd64-gnu test test-v test-filter test-doc test-live bench bench-check doc-check docs-build docs-serve clippy fmt fmt-check license-check license-format check clean install native help test-sql test-sql-all coverage-sql test-uso-kernel msrv openapi-check cross-check fuzz container-check test-salt
 
 # ── Default: native host binary ──────────────────────────────────────────────
 all: build
@@ -275,6 +275,38 @@ test-salt:
 	}
 	cd salt && $(PYTHON) -m unittest discover -s tests -v
 
+# Builds the documentation site with Zensical from the canonical repository
+# Markdown files. Requires Python 3.11+ and Zensical (`pip install zensical`).
+ZENSICAL         ?= zensical
+ZENSICAL_VERSION ?= 0.1.5
+DOCS_ADDR        ?= 127.0.0.1:8000
+docs-build:
+	@$(PYTHON) -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { \
+	  echo "error: make docs-build needs Python 3.11+ (tomllib); $(PYTHON) is $$($(PYTHON) -V 2>&1)."; \
+	  exit 2; \
+	}
+	@command -v $(ZENSICAL) >/dev/null 2>&1 || { \
+	  echo "error: $(ZENSICAL) is not installed (run: pip install zensical==$(ZENSICAL_VERSION))"; \
+	  echo "or override ZENSICAL=/path/to/zensical"; \
+	  exit 2; \
+	}
+	$(PYTHON) -m unittest scripts/test_prepare_docs_site.py
+	$(PYTHON) scripts/prepare-docs-site.py
+	$(ZENSICAL) build --clean --strict
+
+docs-serve:
+	@$(PYTHON) -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { \
+	  echo "error: make docs-serve needs Python 3.11+ (tomllib); $(PYTHON) is $$($(PYTHON) -V 2>&1)."; \
+	  exit 2; \
+	}
+	@command -v $(ZENSICAL) >/dev/null 2>&1 || { \
+	  echo "error: $(ZENSICAL) is not installed (run: pip install zensical==$(ZENSICAL_VERSION))"; \
+	  echo "or override ZENSICAL=/path/to/zensical"; \
+	  exit 2; \
+	}
+	$(PYTHON) scripts/prepare-docs-site.py
+	$(ZENSICAL) serve --dev-addr $(DOCS_ADDR)
+
 # Builds the production image without publishing it, then smoke-tests it.
 container-check:
 	$(CONTAINER_ENGINE) build --build-arg TEMPEST_VERSION=$(VERSION) \
@@ -312,6 +344,8 @@ help:
 	@echo "  make bench                 Run protocol microbenchmarks"
 	@echo "  make bench-check           Enforce gross-regression budgets"
 	@echo "  make doc-check             Build all-features rustdoc with warnings denied"
+	@echo "  make docs-build            Build the Zensical documentation site (strict)"
+	@echo "  make docs-serve            Serve the Zensical documentation site locally"
 	@echo "  make clippy     cargo clippy -D warnings"
 	@echo "  make fmt        Format source"
 	@echo "  make fmt-check  Check formatting without changing files"

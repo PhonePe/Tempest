@@ -1,0 +1,126 @@
+# SPDX-FileCopyrightText: 2026 PhonePe India Pvt. Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+[project]
+site_name = "Tempest"
+site_description = "Release-coherent TFTP and HTTP network-boot artifact server written in Rust."
+site_url = "https://phonepe.github.io/Tempest/"
+repo_url = "https://github.com/PhonePe/Tempest"
+repo_name = "PhonePe/Tempest"
+copyright = "Copyright &copy; 2026 PhonePe India Pvt. Ltd."
+
+# Source markdown files are staged from the repository root and docs/ by
+# scripts/prepare-docs-site.py so existing markdown stays the single source of truth.
+docs_dir = ".tmp/docs-site/docs"
+site_dir = ".tmp/docs-site/site"
+
+nav = [
+    { "Home" = "index.md" },
+    { "Getting Started" = [
+        { "Installation" = "getting-started/install.md" },
+        { "Local Test Runbook" = "getting-started/test-run.md" },
+        { "L2 Flat-Network Demo" = "getting-started/l2-demo.md" },
+        { "Documentation Map" = "getting-started/doc-map.md" },
+    ] },
+    { "Operations" = [
+        { "Deploying Tempest" = "operations/deployment.md" },
+        { "Go-Live Checklist" = "operations/go-live.md" },
+        { "Upgrading" = "operations/upgrading.md" },
+        { "Dual-Plane Containers" = "operations/containers.md" },
+        { "HTTPS Artifact Delivery" = "operations/https.md" },
+        { "Salt Formula" = "operations/salt.md" },
+        { "Grafana Dashboard" = "operations/grafana.md" },
+    ] },
+    { "Guides" = [
+        { "Provisioning HTTP Integration" = "guides/provisioning-http.md" },
+        { "Dependency-Aware Deletion" = "guides/deletion.md" },
+        { "TFTP Client Policy Testing" = "guides/tftp-client-policy.md" },
+        { "Firmware Compatibility" = "guides/firmware-compatibility.md" },
+    ] },
+    { "Extending" = [
+        { "Extension Guide" = "extending/extensions.md" },
+        { "Control Client" = "extending/control-client.md" },
+    ] },
+    { "Project" = [
+        { "Quality Engineering" = "project/quality.md" },
+        { "Security Policy" = "project/security.md" },
+        { "Support" = "project/support.md" },
+        { "Contributing" = "project/contributing.md" },
+        { "Release Process" = "project/release.md" },
+        { "Governance" = "project/governance.md" },
+        { "Code of Conduct" = "project/code-of-conduct.md" },
+        { "Changelog" = "project/changelog.md" },
+    ] },
+]
+
+[project.theme]
+features = [
+    "navigation.tracking",
+    "navigation.path",
+    "navigation.tabs",
+    "navigation.tabs.sticky",
+    "navigation.expand",
+    "navigation.top",
+    "toc.follow",
+    "content.code.copy",
+    "content.code.annotate",
+    "search.suggest",
+    "search.highlight",
+    "search.share",
+]
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme)"
+
+[project.theme.palette.toggle]
+icon = "lucide/sun-moon"
+name = "Switch to light mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: light)"
+scheme = "default"
+primary = "indigo"
+accent = "indigo"
+
+[project.theme.palette.toggle]
+icon = "lucide/sun"
+name = "Switch to dark mode"
+
+[[project.theme.palette]]
+media = "(prefers-color-scheme: dark)"
+scheme = "slate"
+primary = "indigo"
+accent = "indigo"
+
+[project.theme.palette.toggle]
+icon = "lucide/moon"
+name = "Switch to system preference"
+
+[project.markdown_extensions.toc]
+permalink = true
+
+[project.markdown_extensions.admonition]
+
+[project.markdown_extensions.attr_list]
+
+[project.markdown_extensions.md_in_html]
+
+[project.markdown_extensions.tables]
+
+[project.markdown_extensions."pymdownx.details"]
+
+[project.markdown_extensions."pymdownx.highlight"]
+anchor_linenums = true
+
+[project.markdown_extensions."pymdownx.inlinehilite"]
+
+[project.markdown_extensions."pymdownx.superfences"]
+custom_fences = [
+    { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+
+[project.markdown_extensions."pymdownx.tabbed"]
+alternate_style = true
+
+[project.markdown_extensions."pymdownx.tasklist"]
+custom_checkbox = true
