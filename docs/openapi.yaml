@@ -4,7 +4,7 @@
 openapi: 3.1.0
 info:
   title: Tempest HTTP API
-  version: 0.1.0
+  version: 0.2.0
   summary: Release, session, artifact, health, audit, and observability API.
   description: |
     Tempest's control API manages profile-scoped boot releases and source-IP
