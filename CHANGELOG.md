@@ -6,6 +6,55 @@ All notable changes to Tempest are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Explicit release inheritance. A deploy request may declare
+  `inherits: {from, names}`; only the declared names resolve from the base
+  profile's release, every other missing name still fails closed, and there is
+  no silent fallback. One level only. Activation (switch and rollback) returns
+  HTTP 409 (`release inheritance: ...`) unless the base has an active,
+  non-inheriting release containing every declared name; a declared name that
+  is also an own file, or inheriting from the release's own profile, is
+  rejected with HTTP 400. Activating a base release that drops an
+  inherited name or declares `inherits` while others inherit from it, and
+  withdrawing an inherited-from base, are refused. The declaration is part of
+  the manifest digest/signature and is exposed on group responses.
+- Sessions pin the base release atomically with their own release (exposed as
+  `base_release` on session registration). Base pins block withdrawal and
+  deletion/pruning of the base release and count for `drain_all` cutovers.
+- Evidence: audit `delivery.served_from_profile` and the HTTP
+  `x-tempest-served-from-profile` header identify the serving profile; the
+  delivery group/manifest identify the serving release. Per-profile transfer
+  metrics and transfer logs use the serving profile on both TFTP and HTTP.
+  Release activation logs record the declaration.
+- SQL persistence adds nullable `base_boot_profile`, `base_group_id`,
+  `base_version_id`, and `base_manifest_digest` columns (and an index) to
+  `tempest_boot_sessions`, and a nullable, indexed `inherits_from` column to
+  `tempest_version_groups`, on startup for PostgreSQL and MySQL. The durable
+  inheritance check reads only the changed profile, its base, and its
+  dependents, so its cost does not grow with unrelated profiles.
+- `VersionStore::atomic_switch_for_profile_with_inheritance`,
+  `VersionStore::active_release_pins`,
+  `VersionStore::resolve_file_for_transfer_in_boot_chains`, and
+  `PersistenceStore::pin_boot_session_with_base`.
+
+### Changed
+
+- `BootChainManifest` gains `inherits`, `BootSessionEntry` gains
+  `pinned_base_chain`, and `DeliveryIdentity` gains `served_from_profile`;
+  Rust struct literals constructing these public types must add the new field.
+  Manifests without `inherits` keep their existing digests.
+- The typed `tempest-control-client` adds `ReleaseInheritance` to deployment
+  requests and group responses, plus `base_release` to session responses;
+  `DeployRequest` literals must set `inherits`. The client has no
+  `tempest-control-client-v*` release tag yet, so it stays at `0.1.0` and these
+  fields ship in its first tagged release.
+
+### Fixed
+
+- Session registration during a release cutover of the requested profile
+  returns HTTP 409, as documented, instead of 400 `Invalid boot_profile`.
+
 ## [0.1.0] - 2026-11-23
 
 ### Added

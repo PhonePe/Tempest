@@ -110,7 +110,12 @@ membership. Its fallback-profile argument is not authorization: absent or
 expired sessions can resolve only the public `default` release, including when
 a session expires while waiting for the control lock. Live unpinned sessions
 must resolve a member of their own active release before pinning. Missing
-members fail closed. Pinned sessions are manifest-strict on both transports.
+members fail closed. Pinned sessions are manifest-strict on both transports,
+except for names their manifest explicitly declares in `inherits`; those
+resolve only in the base release pinned atomically with the session
+(`BootSessionEntry::pinned_base_chain`). Compositions constructing
+`BootSessionEntry`, `BootChainManifest`, or `DeliveryIdentity` literals must
+set the new `pinned_base_chain`, `inherits`, and `served_from_profile` fields.
 
 Optional provider methods have conservative defaults: `requires_preparation`
 keeps preparation unless a provider explicitly promises it would return `None`
