@@ -4,6 +4,7 @@ target/
 *.py[cod]
 
 /.tmp
+/.cache/
 /dist
 /demo/l2-flat/build/
 demo/l2-flat/downloads/
