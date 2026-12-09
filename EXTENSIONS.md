@@ -441,10 +441,12 @@ exporters must handle those resets. SDK timestamps are provider/stream times,
 not exact per-profile creation times. Sampling across families remains
 best-effort rather than a global transaction.
 
-The local provider sets **60,007 attribute sets per stream**, plus the SDK
-overflow series, enough for three transports times all tracked transfer profiles
-including default. The session-profile gauge `tempest_active_boot_sessions`
-instead uses **twice `server.max_boot_sessions`** (with a minimum session
+The local provider sets **`NATIVE_METRIC_CARDINALITY` attribute sets per
+stream**: two consecutive collections of every transport times all tracked
+transfer profiles including default, plus the SDK overflow series. The
+session-profile gauge `BOOT_SESSIONS_METRIC` (`tempest_active_boot_sessions`)
+instead uses **`boot_sessions_cardinality(server.max_boot_sessions)`**, twice
+`server.max_boot_sessions` (with a minimum session
 capacity of one), because every live session may have a distinct profile and
 SDK 0.32.1 gauges retain the previous collection's labels until after the next
 callback.
@@ -455,6 +457,9 @@ providers must install equivalent or larger **bounded cardinality views** on
 these native instruments (including scope/identity attributes introduced by
 their meter). A provider default of 2,000 will lose profile detail. The bound
 must also cover deployment-specific version/session profile and worker counts.
+`tempest::server` publishes these bounds as `NATIVE_METRIC_CARDINALITY`,
+`BOOT_SESSIONS_METRIC`, and `boot_sessions_cardinality`, and lists every native
+instrument in `native_metric_names()` for providers that match exact names.
 
 Native cumulative histogram series do **not** expire at the business-state TTL:
 they retain lifetime totals until the provider is destroyed. Profile churn can

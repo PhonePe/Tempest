@@ -55,7 +55,12 @@ use client_limit::TftpClientPermit;
 pub(crate) use metrics::ExtensionFailure;
 #[cfg(test)]
 use metrics::MAX_PROFILE_METRICS;
-pub use metrics::{DURATION_BUCKETS, DurationHistogram, ServerMetrics};
+#[cfg(test)]
+pub(crate) use metrics::native_metric_schema;
+pub use metrics::{
+    BOOT_SESSIONS_METRIC, DURATION_BUCKETS, DurationHistogram, NATIVE_METRIC_CARDINALITY,
+    ServerMetrics, boot_sessions_cardinality, native_metric_names,
+};
 
 /// Stable metrics and audit label for UDP TFTP delivery.
 pub const TRANSPORT_TFTP: &str = "TFTP";
@@ -1086,19 +1091,18 @@ impl TftpServerBuilder {
     /// ```no_run
     /// use opentelemetry::metrics::MeterProvider;
     /// use opentelemetry_sdk::metrics::{Instrument, SdkMeterProvider, Stream};
-    /// use tempest::{config::TempestConfig, server::TftpServer};
+    /// use tempest::{config::TempestConfig, server::{self, TftpServer}};
     ///
     /// let config = TempestConfig::default();
-    /// // SDK gauge labels can overlap across two consecutive collections.
-    /// let session_limit = config.server.max_boot_sessions * 2;
+    /// let session_cardinality = server::boot_sessions_cardinality(config.server.max_boot_sessions);
     /// // Add the composition's OTLP reader/exporter to this provider builder.
     /// let provider = SdkMeterProvider::builder()
     ///     .with_view(move |instrument: &Instrument| {
     ///         instrument.name().starts_with("tempest_").then(|| {
-    ///             let limit = if instrument.name() == "tempest_active_boot_sessions" {
-    ///                 session_limit
+    ///             let limit = if instrument.name() == server::BOOT_SESSIONS_METRIC {
+    ///                 session_cardinality
     ///             } else {
-    ///                 60_007
+    ///                 server::NATIVE_METRIC_CARDINALITY
     ///             };
     ///             Stream::builder().with_cardinality_limit(limit).build().unwrap()
     ///         })

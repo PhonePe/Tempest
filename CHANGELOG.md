@@ -8,6 +8,10 @@ All notable changes to Tempest are documented here. The format follows
 
 ### Added
 
+- `tempest::server` exports the native metric cardinality contract
+  (`NATIVE_METRIC_CARDINALITY`, `BOOT_SESSIONS_METRIC`,
+  `boot_sessions_cardinality`, `native_metric_names`) so external meter
+  providers stop copying instrument names and limits.
 - Explicit release inheritance. A deploy request may declare
   `inherits: {from, names}`; only the declared names resolve from the base
   profile's release, every other missing name still fails closed, and there is

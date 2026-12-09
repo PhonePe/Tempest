@@ -15,15 +15,13 @@ use opentelemetry_sdk::metrics::{
     data::ResourceMetrics, reader::MetricReader,
 };
 
-use crate::server::ServerState;
+use crate::server::{
+    BOOT_SESSIONS_METRIC, DURATION_BUCKETS, NATIVE_METRIC_CARDINALITY, ServerState,
+    boot_sessions_cardinality,
+};
 
 mod exposition;
 mod render;
-
-// Fits two consecutive collections of three transports × (10,000 tracked
-// profiles + default). The SDK may additionally emit one overflow series.
-// Cumulative histogram series are lifetime-bounded, not TTL-evicted by the SDK.
-const LOCAL_CARDINALITY_LIMIT: usize = 60_007;
 
 /// Arc adapter lets the server collect its own reader without a global provider.
 #[derive(Debug, Clone)]
@@ -72,18 +70,16 @@ fn local_provider(limit: usize, session_limit: usize) -> (SdkMeterProvider, Shar
         .with_reader(reader.clone())
         .with_view(move |instrument: &opentelemetry_sdk::metrics::Instrument| {
             // Session profiles are bounded by session capacity, independently of
-            // the smaller transfer-profile cache. Each live session can have its
-            // own profile. SDK gauges retain the previous collection's labels
-            // until after the next callback, so allow old + new at full churn.
-            let cardinality = if instrument.name() == "tempest_active_boot_sessions" {
-                session_limit * 2
+            // the smaller transfer-profile cache.
+            let cardinality = if instrument.name() == BOOT_SESSIONS_METRIC {
+                boot_sessions_cardinality(session_limit)
             } else {
                 limit
             };
             let mut stream = Stream::builder().with_cardinality_limit(cardinality);
             if instrument.kind() == InstrumentKind::Histogram {
                 stream = stream.with_aggregation(Aggregation::ExplicitBucketHistogram {
-                    boundaries: crate::server::DURATION_BUCKETS.to_vec(),
+                    boundaries: DURATION_BUCKETS.to_vec(),
                     record_min_max: true,
                 });
             }
@@ -95,7 +91,7 @@ fn local_provider(limit: usize, session_limit: usize) -> (SdkMeterProvider, Shar
 
 pub(crate) fn initialize(state: &Arc<ServerState>, external: Option<Meter>) {
     let (provider, reader) = local_provider(
-        LOCAL_CARDINALITY_LIMIT,
+        NATIVE_METRIC_CARDINALITY,
         state.config.server.max_boot_sessions,
     );
     let local = render::register(state, &provider.meter("tempest"));

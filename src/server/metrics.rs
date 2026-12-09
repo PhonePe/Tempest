@@ -76,6 +76,45 @@ pub const DURATION_BUCKETS: &[f64] = &[
     0.001, 0.005, 0.025, 0.1, 0.5, 1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0,
 ];
 
+/// Attribute sets per stream that external providers must allow for every
+/// native instrument except [`BOOT_SESSIONS_METRIC`]: two consecutive
+/// collections of every transport x (tracked profiles + default), plus one SDK
+/// overflow series. Cumulative histogram series are lifetime-bounded, not
+/// TTL-evicted by the SDK.
+pub const NATIVE_METRIC_CARDINALITY: usize = 2 * TRANSPORT_COUNT * (MAX_PROFILE_METRICS + 1) + 1;
+
+/// Session-profile gauge bounded by [`boot_sessions_cardinality`] instead.
+pub const BOOT_SESSIONS_METRIC: &str = "tempest_active_boot_sessions";
+
+/// Bound for [`BOOT_SESSIONS_METRIC`]. Each live session can have its own
+/// profile, and SDK gauges retain the previous collection's labels until after
+/// the next callback, so full churn needs old + new. A zero capacity is treated
+/// as one session, matching the configuration minimum.
+#[must_use]
+pub const fn boot_sessions_cardinality(max_boot_sessions: usize) -> usize {
+    let sessions = if max_boot_sessions == 0 {
+        1
+    } else {
+        max_boot_sessions
+    };
+    sessions.saturating_mul(2)
+}
+
+/// Every native instrument name, for providers whose views match exact names.
+pub fn native_metric_names() -> impl Iterator<Item = &'static str> {
+    native_metric_schema().filter_map(|line| line.split_once(' ').map(|(name, _)| name))
+}
+
+/// `name kind help` lines for the instruments registered on this platform.
+pub(crate) fn native_metric_schema() -> impl Iterator<Item = &'static str> {
+    include_str!("../api/metrics/schema.txt")
+        .lines()
+        .filter(|line| {
+            cfg!(target_pointer_width = "64")
+                || !line.starts_with("tempest_runtime_worker_busy_seconds_total ")
+        })
+}
+
 /// Compatibility duration accumulator with optional native OTel recording.
 ///
 /// Observations update one exclusive bucket. Snapshots form the cumulative
