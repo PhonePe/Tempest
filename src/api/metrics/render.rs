@@ -626,7 +626,7 @@ pub(super) fn register(state: &Arc<ServerState>, meter: &Meter) -> Registered {
         ),
         (
             2,
-            "tempest_active_boot_sessions",
+            crate::server::BOOT_SESSIONS_METRIC,
             "Number of active boot sessions by boot profile",
         ),
     ] {

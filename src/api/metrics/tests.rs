@@ -290,14 +290,12 @@ async fn native_dimensions_values_schema_and_precision() {
         .map(|(name, help, kind)| format!("{name} {kind} {help}"))
         .collect();
     schema.sort();
-    let expected: Vec<_> = include_str!("schema.txt")
-        .lines()
-        .filter(|line| {
-            cfg!(target_pointer_width = "64")
-                || !line.starts_with("tempest_runtime_worker_busy_seconds_total ")
-        })
-        .collect();
+    let expected: Vec<_> = crate::server::native_metric_schema().collect();
     assert_eq!(schema, expected);
+    assert_eq!(
+        crate::server::native_metric_names().collect::<BTreeSet<_>>(),
+        definitions.iter().map(|d| d.0).collect::<BTreeSet<_>>()
+    );
     assert_eq!(
         definitions
             .iter()
@@ -464,8 +462,16 @@ async fn external_in_memory_export_parity_disabled_http_and_weak_lifetime() {
 }
 
 #[test]
+fn native_cardinality_contract_is_pinned() {
+    // A change here is a downstream provider contract change.
+    assert_eq!(NATIVE_METRIC_CARDINALITY, 60_007);
+    assert_eq!(boot_sessions_cardinality(usize::MAX), usize::MAX);
+    assert!(crate::server::native_metric_names().any(|name| name == BOOT_SESSIONS_METRIC));
+}
+
+#[test]
 fn external_callbacks_do_not_retain_state_or_require_tokio_or_globals() {
-    let (provider, reader) = local_provider(LOCAL_CARDINALITY_LIMIT, LOCAL_CARDINALITY_LIMIT);
+    let (provider, reader) = local_provider(NATIVE_METRIC_CARDINALITY, NATIVE_METRIC_CARDINALITY);
     let server = TftpServer::builder(TempestConfig::default())
         .with_meter(provider.meter("outside-runtime"))
         .build()
@@ -586,7 +592,7 @@ fn standard_data_exposition_preserves_fractions_and_escaped_labels() {
 
 #[tokio::test]
 async fn concurrent_scrapes_exports_and_events_do_not_double_count() {
-    let (provider, reader) = local_provider(LOCAL_CARDINALITY_LIMIT, LOCAL_CARDINALITY_LIMIT);
+    let (provider, reader) = local_provider(NATIVE_METRIC_CARDINALITY, NATIVE_METRIC_CARDINALITY);
     let server = TftpServer::builder(TempestConfig::default())
         .with_meter(provider.meter("concurrent"))
         .build()
