@@ -687,3 +687,29 @@ pub struct HttpObservation {
     /// Time spent producing response headers, including core middleware.
     pub elapsed: Duration,
 }
+
+/// Request metadata supplied to a [`crate::server::TftpServerBuilder::with_http_tracing`] hook.
+///
+/// No raw path, query, or body is exposed; `build` rejects standard credential and
+/// forwarding headers.
+#[derive(Debug)]
+pub struct HttpRequestHead<'a> {
+    /// Standard HTTP method, or `OTHER` for extension methods.
+    pub method: &'static str,
+    /// Core route template, or `None` when no route matched.
+    pub route: Option<&'a str>,
+    /// Only the headers named when the hook was installed.
+    pub headers: &'a axum::http::HeaderMap,
+}
+
+/// A request's span and completion callback, returned by an HTTP tracing hook.
+///
+/// Core runs the request inside `span`, outside authentication and rate limiting.
+/// `finish` is called once with the status when response headers are ready; it is
+/// dropped uncalled if processing is cancelled.
+pub struct HttpRequestTrace {
+    /// Span entered while core handles the request.
+    pub span: tracing::Span,
+    /// Completion callback; must not block or panic.
+    pub finish: Box<dyn FnOnce(u16) + Send>,
+}

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use axum::body::to_bytes;
-use axum::http::Method;
+use axum::http::{HeaderName, Method};
 use tower::ServiceExt;
 
 use super::versions::VerifyGroupRequest;
@@ -224,7 +224,7 @@ fn test_state_with_root_api_bind_key_and_session_limit(
             config.server.http_requests_per_ip_per_second,
             "API",
         )),
-        http_observer: None,
+        http_hooks: Default::default(),
         dscp_manager: Arc::new(crate::features::dscp::DscpManager::new(
             &std::collections::HashMap::new(),
             false,
@@ -2177,7 +2177,7 @@ fn test_api_router_has_undrain_route() {
             config.server.http_requests_per_ip_per_second,
             "API",
         )),
-        http_observer: None,
+        http_hooks: Default::default(),
         dscp_manager: std::sync::Arc::new(crate::features::dscp::DscpManager::new(
             &std::collections::HashMap::new(),
             false,
@@ -2261,6 +2261,129 @@ async fn http_observer_preserves_auth_and_reports_safe_metadata() {
     assert_eq!(observations[1].status, Some(200));
     assert_eq!(observations[2].route, None);
     assert!(observations.iter().all(|item| item.method == "GET"));
+}
+
+#[tokio::test]
+async fn http_tracing_sees_only_named_headers_and_every_status() {
+    let events: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let (traced, finished) = (events.clone(), events.clone());
+    let mut config = crate::config::TempestConfig::default();
+    config.api.api_key = Some("valid-key-0123456789".into());
+    let state = crate::server::TftpServer::builder(config)
+        .with_http_tracing(
+            // A repeated name must not repeat its values.
+            [
+                HeaderName::from_static("traceparent"),
+                HeaderName::from_static("traceparent"),
+            ],
+            move |request| {
+                assert_eq!(request.headers.len(), 1, "{:?}", request.headers);
+                assert!(request.headers.contains_key("traceparent"));
+                traced.lock().unwrap().push(format!(
+                    "start {} {}",
+                    request.method,
+                    request.route.unwrap_or("none")
+                ));
+                let finished = finished.clone();
+                crate::extension::HttpRequestTrace {
+                    span: tracing::Span::none(),
+                    finish: Box::new(move |status| {
+                        finished.lock().unwrap().push(format!("finish {status}"))
+                    }),
+                }
+            },
+        )
+        .build()
+        .unwrap()
+        .state();
+    for (path, key, status) in [
+        ("/api/v1/info", Some("valid-key-0123456789"), StatusCode::OK),
+        (
+            "/api/v1/info",
+            Some("wrong-key-0123456789"),
+            StatusCode::UNAUTHORIZED,
+        ),
+        ("/health", None, StatusCode::OK),
+    ] {
+        let mut request = Request::get(path)
+            .header(
+                "traceparent",
+                "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            )
+            .header("user-agent", "test-client")
+            .extension(ConnectInfo(
+                "127.0.0.1:12345".parse::<SocketAddr>().unwrap(),
+            ));
+        if let Some(key) = key {
+            request = request.header("x-api-key", key);
+        }
+        let response = api_router(state.clone())
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+    }
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            "start GET /api/v1/info",
+            "finish 200",
+            "start GET /api/v1/info",
+            "finish 401",
+            "start GET /health",
+            "finish 200",
+        ]
+    );
+}
+
+#[test]
+fn http_tracing_rejects_credential_and_forwarding_headers() {
+    for header in ["x-api-key", "authorization", "cookie", "x-forwarded-for"] {
+        let error = crate::server::TftpServer::builder(crate::config::TempestConfig::default())
+            .with_http_tracing([HeaderName::from_static(header)], |_| {
+                crate::extension::HttpRequestTrace {
+                    span: tracing::Span::none(),
+                    finish: Box::new(|_| {}),
+                }
+            })
+            .build()
+            .err()
+            .expect("credential header must be rejected")
+            .to_string();
+        assert!(error.contains(header), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn http_tracing_is_not_finished_for_cancelled_processing() {
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let marker = finished.clone();
+    let state = crate::server::TftpServer::builder(crate::config::TempestConfig::default())
+        .with_http_tracing([], move |_| {
+            let marker = marker.clone();
+            crate::extension::HttpRequestTrace {
+                span: tracing::Span::none(),
+                finish: Box::new(move |_| marker.store(true, std::sync::atomic::Ordering::Relaxed)),
+            }
+        })
+        .build()
+        .unwrap()
+        .state();
+    let app = Router::new()
+        .route(
+            "/pending",
+            get(|| async { std::future::pending::<StatusCode>().await }),
+        )
+        .layer(middleware::from_fn_with_state(state, observe_http));
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(10),
+            app.oneshot(Request::get("/pending").body(Body::empty()).unwrap())
+        )
+        .await
+        .is_err()
+    );
+    assert!(!finished.load(std::sync::atomic::Ordering::Relaxed));
 }
 
 #[tokio::test]

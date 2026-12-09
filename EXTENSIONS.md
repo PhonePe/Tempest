@@ -157,6 +157,7 @@ Use the narrowest contract that owns the intended decision:
 | Supply inventory-derived scheduling weight | `ProvisioningPriorityProvider` |
 | Automate sessions, releases, rollback, or withdrawal | HTTP API or a control client |
 | Observe HTTP response production | `TftpServerBuilder::with_http_observer` |
+| Trace HTTP requests, continuing incoming trace context | `TftpServerBuilder::with_http_tracing` |
 | Export native metrics in-process without scraping HTTP | `TftpServerBuilder::with_meter(opentelemetry::metrics::Meter)` |
 
 There is intentionally no catch-all hook for arbitrary TFTP, HTTP, or lifecycle
@@ -561,6 +562,34 @@ let server = TftpServer::builder(TempestConfig::default())
     .with_http_observer(|event| {
         // Submit only to a bounded, nonblocking composition-owned exporter.
         let _ = (event.method, event.route, event.status, event.elapsed);
+    })
+    .build()?;
+# Ok::<(), tempest::error::TempestError>(())
+```
+
+## HTTP Request Tracing
+
+`with_http_tracing` is called once per request, outside authentication and rate
+limiting, with `HttpRequestHead`: the normalized method, core route template
+(or no match), and only the headers the composition named when installing it,
+typically trace-context propagation such as `traceparent`. `build` rejects
+standard credential and forwarding headers (`authorization`,
+`proxy-authorization`, `cookie`, `x-api-key`, `forwarded`, `x-forwarded-for`,
+`x-real-ip`). It returns an
+`HttpRequestTrace`: core runs the request inside its span and calls `finish`
+with the status when response headers are ready, or drops it on cancellation.
+The hook cannot change routing, requests, responses, or security, and must not
+block or panic.
+
+```rust,no_run
+use axum::http::HeaderName;
+use tempest::{config::TempestConfig, extension::HttpRequestTrace, server::TftpServer};
+let server = TftpServer::builder(TempestConfig::default())
+    .with_http_tracing([HeaderName::from_static("traceparent")], |request| {
+        HttpRequestTrace {
+            span: tracing::info_span!("http", method = request.method, route = request.route),
+            finish: Box::new(|status| tracing::debug!(status)),
+        }
     })
     .build()?;
 # Ok::<(), tempest::error::TempestError>(())
