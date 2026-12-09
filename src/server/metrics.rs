@@ -88,10 +88,16 @@ pub const BOOT_SESSIONS_METRIC: &str = "tempest_active_boot_sessions";
 
 /// Bound for [`BOOT_SESSIONS_METRIC`]. Each live session can have its own
 /// profile, and SDK gauges retain the previous collection's labels until after
-/// the next callback, so full churn needs old + new.
+/// the next callback, so full churn needs old + new. A zero capacity is treated
+/// as one session, matching the configuration minimum.
 #[must_use]
 pub const fn boot_sessions_cardinality(max_boot_sessions: usize) -> usize {
-    max_boot_sessions.saturating_mul(2)
+    let sessions = if max_boot_sessions == 0 {
+        1
+    } else {
+        max_boot_sessions
+    };
+    sessions.saturating_mul(2)
 }
 
 /// Every native instrument name, for providers whose views match exact names.

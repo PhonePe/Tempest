@@ -465,8 +465,47 @@ async fn external_in_memory_export_parity_disabled_http_and_weak_lifetime() {
 fn native_cardinality_contract_is_pinned() {
     // A change here is a downstream provider contract change.
     assert_eq!(NATIVE_METRIC_CARDINALITY, 60_007);
+    assert_eq!(boot_sessions_cardinality(0), 2);
+    assert_eq!(boot_sessions_cardinality(1), 2);
+    assert_eq!(boot_sessions_cardinality(100), 200);
     assert_eq!(boot_sessions_cardinality(usize::MAX), usize::MAX);
     assert!(crate::server::native_metric_names().any(|name| name == BOOT_SESSIONS_METRIC));
+}
+
+#[test]
+fn external_exact_name_view_covers_every_native_instrument() {
+    let names: BTreeSet<_> = crate::server::native_metric_names().collect();
+    let matched = Arc::new(std::sync::Mutex::new(BTreeSet::new()));
+    let seen = Arc::clone(&matched);
+    let config = TempestConfig::default();
+    let session_cardinality = boot_sessions_cardinality(config.server.max_boot_sessions);
+    let reader = ManualReader::builder().build();
+    let provider = SdkMeterProvider::builder()
+        .with_reader(reader)
+        .with_view(move |instrument: &opentelemetry_sdk::metrics::Instrument| {
+            let name = names.get(instrument.name())?;
+            seen.lock().unwrap().insert(*name);
+            let limit = if *name == BOOT_SESSIONS_METRIC {
+                session_cardinality
+            } else {
+                NATIVE_METRIC_CARDINALITY
+            };
+            Some(
+                Stream::builder()
+                    .with_cardinality_limit(limit)
+                    .build()
+                    .unwrap(),
+            )
+        })
+        .build();
+    let _server = TftpServer::builder(config)
+        .with_meter(provider.meter("external-exact-names"))
+        .build()
+        .unwrap();
+    assert_eq!(
+        *matched.lock().unwrap(),
+        crate::server::native_metric_names().collect::<BTreeSet<_>>()
+    );
 }
 
 #[test]
