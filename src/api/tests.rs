@@ -2304,6 +2304,7 @@ async fn http_tracing_sees_only_named_headers_and_every_status() {
             StatusCode::UNAUTHORIZED,
         ),
         ("/health", None, StatusCode::OK),
+        ("/does-not-exist", None, StatusCode::NOT_FOUND),
     ] {
         let mut request = Request::get(path)
             .header(
@@ -2332,13 +2333,126 @@ async fn http_tracing_sees_only_named_headers_and_every_status() {
             "finish 401",
             "start GET /health",
             "finish 200",
+            "start GET none",
+            "finish 404",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn http_tracing_runs_handler_and_finish_inside_the_span() {
+    let _subscriber = tracing::subscriber::set_default(tracing_subscriber::registry());
+    let seen: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let (in_handler, in_finish) = (seen.clone(), seen.clone());
+    let current = || {
+        tracing::Span::current()
+            .metadata()
+            .map_or("none", |metadata| metadata.name())
+            .to_owned()
+    };
+    let state = crate::server::TftpServer::builder(crate::config::TempestConfig::default())
+        .with_http_tracing([], move |_| {
+            let in_finish = in_finish.clone();
+            crate::extension::HttpRequestTrace {
+                span: tracing::info_span!("test_http_request"),
+                finish: Box::new(move |_| in_finish.lock().unwrap().push(current())),
+            }
+        })
+        .build()
+        .unwrap()
+        .state();
+    let app = Router::new()
+        .route(
+            "/traced",
+            get(move || async move {
+                in_handler.lock().unwrap().push(current());
+                StatusCode::OK
+            }),
+        )
+        .layer(middleware::from_fn_with_state(state, observe_http));
+    let response = app
+        .oneshot(Request::get("/traced").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        ["test_http_request", "test_http_request"]
+    );
+    assert!(tracing::Span::current().is_none());
+}
+
+#[tokio::test]
+async fn http_observer_and_tracing_both_fire_including_on_cancellation() {
+    let events: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let (observed, started, finished) = (events.clone(), events.clone(), events.clone());
+    let state = crate::server::TftpServer::builder(crate::config::TempestConfig::default())
+        .with_http_observer(move |observation| {
+            observed
+                .lock()
+                .unwrap()
+                .push(format!("observe {:?}", observation.status));
+        })
+        .with_http_tracing([], move |request| {
+            started
+                .lock()
+                .unwrap()
+                .push(format!("start {}", request.route.unwrap_or("none")));
+            let finished = finished.clone();
+            crate::extension::HttpRequestTrace {
+                span: tracing::Span::none(),
+                finish: Box::new(move |status| {
+                    finished.lock().unwrap().push(format!("finish {status}"))
+                }),
+            }
+        })
+        .build()
+        .unwrap()
+        .state();
+    let app = Router::new()
+        .route("/ok", get(|| async { StatusCode::OK }))
+        .route(
+            "/pending",
+            get(|| async { std::future::pending::<StatusCode>().await }),
+        )
+        .layer(middleware::from_fn_with_state(state, observe_http));
+    let response = app
+        .clone()
+        .oneshot(Request::get("/ok").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(10),
+            app.oneshot(Request::get("/pending").body(Body::empty()).unwrap())
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        [
+            "start /ok",
+            "finish 200",
+            "observe Some(200)",
+            "start /pending",
+            "observe None",
         ]
     );
 }
 
 #[test]
 fn http_tracing_rejects_credential_and_forwarding_headers() {
-    for header in ["x-api-key", "authorization", "cookie", "x-forwarded-for"] {
+    for header in [
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "x-api-key",
+        "forwarded",
+        "x-forwarded-for",
+        "x-real-ip",
+    ] {
         let error = crate::server::TftpServer::builder(crate::config::TempestConfig::default())
             .with_http_tracing([HeaderName::from_static(header)], |_| {
                 crate::extension::HttpRequestTrace {

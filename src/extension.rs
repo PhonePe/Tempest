@@ -705,8 +705,8 @@ pub struct HttpRequestHead<'a> {
 /// A request's span and completion callback, returned by an HTTP tracing hook.
 ///
 /// Core runs the request inside `span`, outside authentication and rate limiting.
-/// `finish` is called once with the status when response headers are ready; it is
-/// dropped uncalled if processing is cancelled.
+/// `finish` is called once, inside `span`, with the status when response headers
+/// are ready; it is dropped uncalled if processing is cancelled.
 pub struct HttpRequestTrace {
     /// Span entered while core handles the request.
     pub span: tracing::Span,

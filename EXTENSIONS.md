@@ -576,8 +576,9 @@ typically trace-context propagation such as `traceparent`. `build` rejects
 standard credential and forwarding headers (`authorization`,
 `proxy-authorization`, `cookie`, `x-api-key`, `forwarded`, `x-forwarded-for`,
 `x-real-ip`). It returns an
-`HttpRequestTrace`: core runs the request inside its span and calls `finish`
-with the status when response headers are ready, or drops it on cancellation.
+`HttpRequestTrace`: core runs the request inside its span and, still inside it,
+calls `finish` with the status when response headers are ready, or drops it on
+cancellation.
 The hook cannot change routing, requests, responses, or security, and must not
 block or panic.
 

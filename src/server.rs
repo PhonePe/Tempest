@@ -1178,7 +1178,7 @@ impl TftpServerBuilder {
     /// Called once per request, outside authentication and rate limiting, with
     /// only [`crate::extension::HttpRequestHead`], whose headers are limited to
     /// `headers`. Core runs the request inside the returned span and reports its
-    /// status. The hook cannot change routing, requests, responses, or security.
+    /// status inside that span. The hook cannot change routing, requests, responses, or security.
     /// It must not block or panic. [`Self::build`] rejects standard credential and
     /// forwarding headers such as `x-api-key` or `x-forwarded-for`.
     ///
@@ -1203,8 +1203,14 @@ impl TftpServerBuilder {
         + Sync
         + 'static,
     ) -> Self {
+        let mut names = Vec::new();
+        for name in headers {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
         self.http_hooks.tracing = Some(HttpTracing {
-            headers: headers.into_iter().collect(),
+            headers: names.into(),
             start: Arc::new(start),
         });
         self

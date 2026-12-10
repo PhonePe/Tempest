@@ -1543,9 +1543,6 @@ fn traced_headers(
 ) -> axum::http::HeaderMap {
     let mut traced = axum::http::HeaderMap::new();
     for name in names {
-        if traced.contains_key(name) {
-            continue;
-        }
         for value in headers.get_all(name) {
             traced.append(name.clone(), value.clone());
         }
@@ -1617,6 +1614,7 @@ async fn observe_http(
         guard.observation.status = Some(status);
     }
     if let Some(trace) = trace {
+        let _entered = trace.span.enter();
         (trace.finish)(status);
     }
     response
