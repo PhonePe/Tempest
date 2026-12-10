@@ -12,6 +12,12 @@ All notable changes to Tempest are documented here. The format follows
   (`NATIVE_METRIC_CARDINALITY`, `BOOT_SESSIONS_METRIC`,
   `boot_sessions_cardinality`, `native_metric_names`) so external meter
   providers stop copying instrument names and limits.
+- `TftpServerBuilder::with_http_tracing` runs each HTTP API request inside a
+  composition-supplied span and reports its status, seeing only the method,
+  route template, and the headers the composition names; standard credential
+  and forwarding headers are rejected. Incoming trace context can thus reach
+  request logs. The hook cannot change routing, requests, responses, or
+  security.
 - Explicit release inheritance. A deploy request may declare
   `inherits: {from, names}`; only the declared names resolve from the base
   profile's release, every other missing name still fails closed, and there is

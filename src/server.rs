@@ -428,8 +428,8 @@ pub struct ServerState {
     pub(crate) unexpected_log_limiter: Arc<PerIpRateLimiter>,
     /// Per-IP rate limiter for the HTTP API (shared with api/mod.rs middleware)
     pub http_rate_limiter: Arc<PerIpRateLimiter>,
-    /// Optional read-only observer of HTTP response production.
-    pub(crate) http_observer: Option<HttpObserverCallback>,
+    /// Optional composition-supplied HTTP observer and tracing hooks.
+    pub(crate) http_hooks: HttpHooks,
     /// DSCP/QoS manager — applies TOS byte marking per boot phase
     pub dscp_manager: Arc<DscpManager>,
     /// Durable delivery audit log — None if audit is not configured.
@@ -1003,7 +1003,37 @@ pub struct TftpServer {
     state: Arc<ServerState>,
 }
 
-type HttpObserverCallback = Arc<dyn Fn(crate::extension::HttpObservation) + Send + Sync>;
+pub(crate) type HttpObserverCallback = Arc<dyn Fn(crate::extension::HttpObservation) + Send + Sync>;
+type HttpTracingHook = Arc<
+    dyn Fn(crate::extension::HttpRequestHead<'_>) -> crate::extension::HttpRequestTrace
+        + Send
+        + Sync,
+>;
+
+/// Standard credential and forwarding headers, which a tracing hook may never read.
+const UNTRACEABLE_HEADERS: [&str; 7] = [
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-api-key",
+    "forwarded",
+    "x-forwarded-for",
+    "x-real-ip",
+];
+
+/// A tracing hook and the request headers it reads.
+#[derive(Clone)]
+pub(crate) struct HttpTracing {
+    pub(crate) headers: Arc<[axum::http::HeaderName]>,
+    pub(crate) start: HttpTracingHook,
+}
+
+/// Composition-supplied HTTP hooks; empty by default.
+#[derive(Clone, Default)]
+pub(crate) struct HttpHooks {
+    pub(crate) observer: Option<HttpObserverCallback>,
+    pub(crate) tracing: Option<HttpTracing>,
+}
 
 /// Builder for composing the Tempest server with optional extension crates.
 ///
@@ -1015,7 +1045,7 @@ type HttpObserverCallback = Arc<dyn Fn(crate::extension::HttpObservation) + Send
 pub struct TftpServerBuilder {
     config: TempestConfig,
     meter: Option<opentelemetry::metrics::Meter>,
-    http_observer: Option<HttpObserverCallback>,
+    http_hooks: HttpHooks,
     quarantined_files: Arc<DashSet<String>>,
     persistence: Option<Arc<PersistenceStore>>,
     scheduler: Option<Arc<dyn TransferScheduler>>,
@@ -1030,7 +1060,7 @@ pub struct TftpServerBuilder {
 /// Internal component bundle consumed when constructing shared server state.
 struct TftpServerComponents {
     meter: Option<opentelemetry::metrics::Meter>,
-    http_observer: Option<HttpObserverCallback>,
+    http_hooks: HttpHooks,
     quarantined_files: Arc<DashSet<String>>,
     persistence: Option<Arc<PersistenceStore>>,
     scheduler: Option<Arc<dyn TransferScheduler>>,
@@ -1047,7 +1077,7 @@ impl TftpServerComponents {
     fn core(quarantined_files: Arc<DashSet<String>>) -> Self {
         Self {
             meter: None,
-            http_observer: None,
+            http_hooks: HttpHooks::default(),
             quarantined_files,
             persistence: None,
             scheduler: None,
@@ -1067,7 +1097,7 @@ impl TftpServerBuilder {
         Self {
             config,
             meter: None,
-            http_observer: None,
+            http_hooks: HttpHooks::default(),
             quarantined_files: Arc::new(DashSet::new()),
             persistence: None,
             scheduler: None,
@@ -1139,7 +1169,50 @@ impl TftpServerBuilder {
         mut self,
         observer: impl Fn(crate::extension::HttpObservation) + Send + Sync + 'static,
     ) -> Self {
-        self.http_observer = Some(Arc::new(observer));
+        self.http_hooks.observer = Some(Arc::new(observer));
+        self
+    }
+
+    /// Trace each HTTP request in a composition-owned span.
+    ///
+    /// Called once per request, outside authentication and rate limiting, with
+    /// only [`crate::extension::HttpRequestHead`], whose headers are limited to
+    /// `headers`. Core runs the request inside the returned span and reports its
+    /// status inside that span. The hook cannot change routing, requests, responses, or security.
+    /// It must not block or panic. [`Self::build`] rejects standard credential and
+    /// forwarding headers such as `x-api-key` or `x-forwarded-for`.
+    ///
+    /// ```no_run
+    /// use axum::http::HeaderName;
+    /// use tempest::{config::TempestConfig, extension::HttpRequestTrace, server::TftpServer};
+    /// let server = TftpServer::builder(TempestConfig::default())
+    ///     .with_http_tracing([HeaderName::from_static("traceparent")], |request| {
+    ///         HttpRequestTrace {
+    ///             span: tracing::info_span!("http", method = request.method, route = request.route),
+    ///             finish: Box::new(|status| tracing::debug!(status)),
+    ///         }
+    ///     })
+    ///     .build()?;
+    /// # Ok::<(), tempest::error::TempestError>(())
+    /// ```
+    pub fn with_http_tracing(
+        mut self,
+        headers: impl IntoIterator<Item = axum::http::HeaderName>,
+        start: impl Fn(crate::extension::HttpRequestHead<'_>) -> crate::extension::HttpRequestTrace
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        let mut names = Vec::new();
+        for name in headers {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        self.http_hooks.tracing = Some(HttpTracing {
+            headers: names.into(),
+            start: Arc::new(start),
+        });
         self
     }
 
@@ -1208,9 +1281,20 @@ impl TftpServerBuilder {
     /// malformed, or inconsistent, or resource limits are invalid. In particular,
     /// `server.max_boot_sessions` must be in `1..=1_000_000`.
     pub fn build(self) -> Result<TftpServer, TempestError> {
+        if let Some(header) = self
+            .http_hooks
+            .tracing
+            .iter()
+            .flat_map(|tracing| tracing.headers.iter())
+            .find(|header| UNTRACEABLE_HEADERS.contains(&header.as_str()))
+        {
+            return Err(TempestError::Config(format!(
+                "HTTP tracing may not read the {header} header"
+            )));
+        }
         let components = TftpServerComponents {
             meter: self.meter,
-            http_observer: self.http_observer,
+            http_hooks: self.http_hooks,
             quarantined_files: self.quarantined_files,
             persistence: self.persistence,
             scheduler: self.scheduler,
@@ -1373,7 +1457,7 @@ impl TftpServer {
             })?;
         let TftpServerComponents {
             meter,
-            http_observer,
+            http_hooks,
             quarantined_files,
             persistence,
             scheduler,
@@ -1506,7 +1590,7 @@ impl TftpServer {
                 config.server.http_requests_per_ip_per_second,
                 "API",
             )),
-            http_observer,
+            http_hooks,
             dscp_manager,
             audit_log,
             audit_writer,

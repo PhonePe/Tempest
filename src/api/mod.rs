@@ -1537,8 +1537,21 @@ pub fn api_router(state: Arc<ServerState>) -> Router {
         .with_state(state)
 }
 
+fn traced_headers(
+    headers: &axum::http::HeaderMap,
+    names: &[axum::http::HeaderName],
+) -> axum::http::HeaderMap {
+    let mut traced = axum::http::HeaderMap::new();
+    for name in names {
+        for value in headers.get_all(name) {
+            traced.append(name.clone(), value.clone());
+        }
+    }
+    traced
+}
+
 struct HttpObservationGuard {
-    state: Arc<ServerState>,
+    observer: crate::server::HttpObserverCallback,
     started: Instant,
     observation: crate::extension::HttpObservation,
 }
@@ -1546,9 +1559,7 @@ struct HttpObservationGuard {
 impl Drop for HttpObservationGuard {
     fn drop(&mut self) {
         self.observation.elapsed = self.started.elapsed();
-        if let Some(observer) = &self.state.http_observer {
-            observer(self.observation.clone());
-        }
+        (self.observer)(self.observation.clone());
     }
 }
 
@@ -1557,7 +1568,8 @@ async fn observe_http(
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    if state.http_observer.is_none() {
+    let hooks = &state.http_hooks;
+    if hooks.observer.is_none() && hooks.tracing.is_none() {
         return next.run(request).await;
     }
     let method = match request.method().as_str() {
@@ -1572,21 +1584,39 @@ async fn observe_http(
         "TRACE" => "TRACE",
         _ => "OTHER",
     };
-    let mut guard = HttpObservationGuard {
+    let route = request
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|path| path.as_str().to_owned());
+    let trace = hooks.tracing.as_ref().map(|tracing| {
+        (tracing.start)(crate::extension::HttpRequestHead {
+            method,
+            route: route.as_deref(),
+            headers: &traced_headers(request.headers(), &tracing.headers),
+        })
+    });
+    let mut guard = hooks.observer.clone().map(|observer| HttpObservationGuard {
+        observer,
         started: Instant::now(),
         observation: crate::extension::HttpObservation {
             method,
-            route: request
-                .extensions()
-                .get::<axum::extract::MatchedPath>()
-                .map(|path| path.as_str().to_owned()),
+            route,
             status: None,
             elapsed: Duration::ZERO,
         },
-        state,
+    });
+    let response = match &trace {
+        Some(trace) => tracing::Instrument::instrument(next.run(request), trace.span.clone()).await,
+        None => next.run(request).await,
     };
-    let response = next.run(request).await;
-    guard.observation.status = Some(response.status().as_u16());
+    let status = response.status().as_u16();
+    if let Some(guard) = &mut guard {
+        guard.observation.status = Some(status);
+    }
+    if let Some(trace) = trace {
+        let _entered = trace.span.enter();
+        (trace.finish)(status);
+    }
     response
 }
 
