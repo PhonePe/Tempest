@@ -26,7 +26,7 @@ use sqlx::Row;
 
 mod runtime;
 pub use runtime::ReaderRegistration;
-pub(super) use runtime::ServingLease;
+pub(super) use runtime::{PRE_CLUSTER_PROTOCOLS, ServingLease};
 
 const MAX_READERS: i64 = 4096;
 const MAX_RESERVATIONS: i64 = 100;
@@ -112,23 +112,30 @@ pub(crate) enum CoordinationError {
 }
 
 impl PersistenceStore {
-    /// Called only under the existing serialized schema migration lock.
-    pub(super) async fn migrate_deletion_coordination(&self) -> Result<(), TempestError> {
+    /// Creates coordination tables; called only under the schema migration lock.
+    /// Secondary indexes are cluster-prefixed and owned by the cluster migration.
+    pub(super) async fn migrate_deletion_coordination_schema(&self) -> Result<(), TempestError> {
         self.migrate_serving_coordination().await?;
         // Binary ASCII keys avoid MySQL's default case-insensitive ID aliasing.
         let suffix = match self.dialect {
             DatabaseDialect::Postgres => "",
             DatabaseDialect::MySql => " ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin",
         };
+        let cluster = super::cluster_column_sql(self.dialect);
         for (table, key) in [
-            ("tempest_group_readers", "PRIMARY KEY (operation_id)"),
+            (
+                "tempest_group_readers",
+                "PRIMARY KEY (cluster_id, operation_id)",
+            ),
             (
                 "tempest_group_deletion_reservations",
-                "PRIMARY KEY (boot_profile, group_id), UNIQUE (operation_id)",
+                "PRIMARY KEY (cluster_id, boot_profile, group_id),
+                 CONSTRAINT tempest_reservations_operation_key UNIQUE (cluster_id, operation_id)",
             ),
         ] {
             sqlx::query(&format!(
                 "CREATE TABLE IF NOT EXISTS {table} (
+                    cluster_id {cluster},
                     operation_id VARCHAR(32) NOT NULL,
                     boot_profile VARCHAR(64) NOT NULL,
                     group_id VARCHAR(128) NOT NULL,
@@ -141,63 +148,13 @@ impl PersistenceStore {
             .await
             .map_err(|e| persistence_error("migrate deletion coordination", e))?;
         }
-        // Bounded point lookups rather than scanning unrelated readers, sessions, or releases.
-        for (table, index, columns) in [
-            (
-                "tempest_group_readers",
-                "tempest_readers_group_idx",
-                "boot_profile, group_id",
-            ),
-            (
-                "tempest_boot_sessions",
-                "tempest_sessions_group_idx",
-                "boot_profile, pinned_group_id",
-            ),
-            (
-                "tempest_boot_sessions",
-                "tempest_sessions_base_group_idx",
-                "base_boot_profile, base_group_id",
-            ),
-            (
-                "tempest_version_groups",
-                "tempest_groups_inherits_from_idx",
-                "inherits_from",
-            ),
-        ] {
-            let statement = match self.dialect {
-                DatabaseDialect::Postgres => {
-                    format!("CREATE INDEX IF NOT EXISTS {index} ON {table} ({columns})")
-                }
-                DatabaseDialect::MySql => {
-                    let exists: i64 = sqlx::query_scalar(
-                        "SELECT COUNT(*) FROM information_schema.statistics
-                         WHERE table_schema = DATABASE() AND table_name = ? AND index_name = ?",
-                    )
-                    .bind(table)
-                    .bind(index)
-                    .fetch_one(&self.pool)
-                    .await
-                    .map_err(|e| persistence_error("inspect coordination index", e))?;
-                    if exists != 0 {
-                        continue;
-                    }
-                    format!("CREATE INDEX {index} ON {table} ({columns})")
-                }
-            };
-            sqlx::query(&statement)
-                .execute(&self.pool)
-                .await
-                .map_err(|e| persistence_error("migrate coordination index", e))?;
-        }
-        self.migrate_ownership_index().await?;
-        Ok(())
+        self.migrate_ownership_schema().await
     }
 
-    fn coordination_sql(&self, postgres: &'static str, mysql: &'static str) -> &'static str {
-        match self.dialect {
-            DatabaseDialect::Postgres => postgres,
-            DatabaseDialect::MySql => mysql,
-        }
+    /// Creates this cluster's coordination singletons and ownership index.
+    pub(super) async fn initialize_deletion_coordination(&self) -> Result<(), TempestError> {
+        self.initialize_serving_coordination().await?;
+        self.initialize_ownership_index().await
     }
 
     async fn begin_coordination(&self) -> Result<TracedTransaction<'_>, CoordinationError> {
@@ -216,9 +173,9 @@ impl PersistenceStore {
         tx: &mut TracedTransaction<'_>,
         identity: &GroupIdentity,
     ) -> Result<bool, CoordinationError> {
-        let row = sqlx::query(self.coordination_sql(
-            "SELECT boot_profile, group_id, version_id, manifest_digest, CAST(active AS INTEGER) AS is_active FROM tempest_version_groups WHERE boot_profile = $1 AND group_id = $2 FOR UPDATE",
-            "SELECT boot_profile, group_id, version_id, manifest_digest, CAST(active AS SIGNED) AS is_active FROM tempest_version_groups WHERE boot_profile = ? AND group_id = ? FOR UPDATE",
+        let row = sqlx::query(&self.scoped_sql(
+            "SELECT boot_profile, group_id, version_id, manifest_digest, CAST(active AS INTEGER) AS is_active FROM tempest_version_groups WHERE cluster_id = :cluster AND boot_profile = $1 AND group_id = $2 FOR UPDATE",
+            "SELECT boot_profile, group_id, version_id, manifest_digest, CAST(active AS SIGNED) AS is_active FROM tempest_version_groups WHERE cluster_id = :cluster AND boot_profile = ? AND group_id = ? FOR UPDATE",
         )).bind(&identity.profile).bind(&identity.group).fetch_optional(tx.executor()).await
             .map_err(|e| persistence_error("read coordination group", e))?
             .ok_or(CoordinationError::IdentityChanged)?;
@@ -236,9 +193,9 @@ impl PersistenceStore {
         tx: &mut TracedTransaction<'_>,
         identity: &GroupIdentity,
     ) -> Result<Option<sqlx::any::AnyRow>, CoordinationError> {
-        sqlx::query(self.coordination_sql(
-            "SELECT operation_id, boot_profile, group_id, version_id, manifest_digest FROM tempest_group_deletion_reservations WHERE boot_profile = $1 AND group_id = $2 FOR UPDATE",
-            "SELECT operation_id, boot_profile, group_id, version_id, manifest_digest FROM tempest_group_deletion_reservations WHERE boot_profile = ? AND group_id = ? FOR UPDATE",
+        sqlx::query(&self.scoped_sql(
+            "SELECT operation_id, boot_profile, group_id, version_id, manifest_digest FROM tempest_group_deletion_reservations WHERE cluster_id = :cluster AND boot_profile = $1 AND group_id = $2 FOR UPDATE",
+            "SELECT operation_id, boot_profile, group_id, version_id, manifest_digest FROM tempest_group_deletion_reservations WHERE cluster_id = :cluster AND boot_profile = ? AND group_id = ? FOR UPDATE",
         )).bind(&identity.profile).bind(&identity.group).fetch_optional(tx.executor()).await
             .map_err(|e| persistence_error("read deletion reservation", e).into())
     }
@@ -271,9 +228,9 @@ impl PersistenceStore {
         if self.coordination_reservation(tx, identity).await?.is_some() {
             return Err(CoordinationError::Reserved);
         }
-        let existing = sqlx::query(self.coordination_sql(
-            "SELECT boot_profile, group_id, version_id, manifest_digest FROM tempest_group_readers WHERE operation_id = $1 FOR UPDATE",
-            "SELECT boot_profile, group_id, version_id, manifest_digest FROM tempest_group_readers WHERE operation_id = ? FOR UPDATE",
+        let existing = sqlx::query(&self.scoped_sql(
+            "SELECT boot_profile, group_id, version_id, manifest_digest FROM tempest_group_readers WHERE cluster_id = :cluster AND operation_id = $1 FOR UPDATE",
+            "SELECT boot_profile, group_id, version_id, manifest_digest FROM tempest_group_readers WHERE cluster_id = :cluster AND operation_id = ? FOR UPDATE",
         )).bind(&id.0).fetch_optional(tx.executor()).await.map_err(|e| persistence_error("read reader registration", e))?;
         if let Some(row) = existing {
             return if matches_identity(&row, identity)? {
@@ -285,9 +242,10 @@ impl PersistenceStore {
         match self.check_coordination_capacity(tx, false).await {
             Ok(()) => {}
             Err(CoordinationError::Capacity) => {
-                sqlx::query(
-                    "UPDATE tempest_deletion_safety SET reader_tracking_exhausted = 1 WHERE id = 1",
-                )
+                sqlx::query(&self.scoped(
+                    "UPDATE tempest_deletion_safety SET reader_tracking_exhausted = 1
+                     WHERE cluster_id = :cluster AND id = 1",
+                ))
                 .execute(tx.executor())
                 .await
                 .map_err(|e| persistence_error("disable deletion after reader exhaustion", e))?;
@@ -340,26 +298,26 @@ impl PersistenceStore {
         if self.coordination_group(tx, identity).await? {
             return Err(CoordinationError::Active);
         }
-        let session = sqlx::query(self.coordination_sql(
-            "SELECT client_ip FROM tempest_boot_sessions WHERE boot_profile = $1 AND pinned_group_id = $2 AND expires_at > $3 LIMIT 1 FOR UPDATE",
-            "SELECT client_ip FROM tempest_boot_sessions WHERE boot_profile = ? AND pinned_group_id = ? AND expires_at > ? LIMIT 1 FOR UPDATE",
+        let session = sqlx::query(&self.scoped_sql(
+            "SELECT client_ip FROM tempest_boot_sessions WHERE cluster_id = :cluster AND boot_profile = $1 AND pinned_group_id = $2 AND expires_at > $3 LIMIT 1 FOR UPDATE",
+            "SELECT client_ip FROM tempest_boot_sessions WHERE cluster_id = :cluster AND boot_profile = ? AND pinned_group_id = ? AND expires_at > ? LIMIT 1 FOR UPDATE",
         )).bind(&identity.profile).bind(&identity.group).bind(crate::timestamp::to_rfc3339(jiff::Timestamp::now()))
             .fetch_optional(tx.executor()).await.map_err(|e| persistence_error("check deletion sessions", e))?;
         if session.is_some() {
             return Err(CoordinationError::LiveSession);
         }
         // Sessions of another profile may pin this release as their inheritance base.
-        let base = sqlx::query(self.coordination_sql(
-            "SELECT client_ip FROM tempest_boot_sessions WHERE base_boot_profile = $1 AND base_group_id = $2 AND expires_at > $3 LIMIT 1 FOR UPDATE",
-            "SELECT client_ip FROM tempest_boot_sessions WHERE base_boot_profile = ? AND base_group_id = ? AND expires_at > ? LIMIT 1 FOR UPDATE",
+        let base = sqlx::query(&self.scoped_sql(
+            "SELECT client_ip FROM tempest_boot_sessions WHERE cluster_id = :cluster AND base_boot_profile = $1 AND base_group_id = $2 AND expires_at > $3 LIMIT 1 FOR UPDATE",
+            "SELECT client_ip FROM tempest_boot_sessions WHERE cluster_id = :cluster AND base_boot_profile = ? AND base_group_id = ? AND expires_at > ? LIMIT 1 FOR UPDATE",
         )).bind(&identity.profile).bind(&identity.group).bind(crate::timestamp::to_rfc3339(jiff::Timestamp::now()))
             .fetch_optional(tx.executor()).await.map_err(|e| persistence_error("check deletion base sessions", e))?;
         if base.is_some() {
             return Err(CoordinationError::LiveSession);
         }
-        let reader = sqlx::query(self.coordination_sql(
-            "SELECT operation_id FROM tempest_group_readers WHERE boot_profile = $1 AND group_id = $2 LIMIT 1 FOR UPDATE",
-            "SELECT operation_id FROM tempest_group_readers WHERE boot_profile = ? AND group_id = ? LIMIT 1 FOR UPDATE",
+        let reader = sqlx::query(&self.scoped_sql(
+            "SELECT operation_id FROM tempest_group_readers WHERE cluster_id = :cluster AND boot_profile = $1 AND group_id = $2 LIMIT 1 FOR UPDATE",
+            "SELECT operation_id FROM tempest_group_readers WHERE cluster_id = :cluster AND boot_profile = ? AND group_id = ? LIMIT 1 FOR UPDATE",
         )).bind(&identity.profile).bind(&identity.group).fetch_optional(tx.executor()).await
             .map_err(|e| persistence_error("check deletion readers", e))?;
         if reader.is_some() {
@@ -373,9 +331,9 @@ impl PersistenceStore {
             };
         }
         // A token cannot be rebound to a different group, even after an uncertain commit.
-        let existing = sqlx::query(self.coordination_sql(
-            "SELECT operation_id FROM tempest_group_deletion_reservations WHERE operation_id = $1 FOR UPDATE",
-            "SELECT operation_id FROM tempest_group_deletion_reservations WHERE operation_id = ? FOR UPDATE",
+        let existing = sqlx::query(&self.scoped_sql(
+            "SELECT operation_id FROM tempest_group_deletion_reservations WHERE cluster_id = :cluster AND operation_id = $1 FOR UPDATE",
+            "SELECT operation_id FROM tempest_group_deletion_reservations WHERE cluster_id = :cluster AND operation_id = ? FOR UPDATE",
         )).bind(&id.0).fetch_optional(tx.executor()).await.map_err(|e| persistence_error("check reservation ID", e))?;
         if existing.is_some() {
             return Err(CoordinationError::IdConflict);
@@ -388,9 +346,10 @@ impl PersistenceStore {
         &self,
         tx: &mut TracedTransaction<'_>,
     ) -> Result<bool, TempestError> {
-        let exhausted: i32 = sqlx::query_scalar(
-            "SELECT reader_tracking_exhausted FROM tempest_deletion_safety WHERE id = 1",
-        )
+        let exhausted: i32 = sqlx::query_scalar(&self.scoped(
+            "SELECT reader_tracking_exhausted FROM tempest_deletion_safety
+             WHERE cluster_id = :cluster AND id = 1",
+        ))
         .fetch_one(tx.executor())
         .await
         .map_err(|e| persistence_error("check deletion safety", e))?;
@@ -413,9 +372,10 @@ impl PersistenceStore {
         reservation: bool,
     ) -> Result<(), CoordinationError> {
         if !reservation {
-            let count: i64 = sqlx::query_scalar(
-                "SELECT registered_count FROM tempest_reader_capacity WHERE id = 1 FOR UPDATE",
-            )
+            let count: i64 = sqlx::query_scalar(&self.scoped(
+                "SELECT registered_count FROM tempest_reader_capacity
+                 WHERE cluster_id = :cluster AND id = 1 FOR UPDATE",
+            ))
             .fetch_one(tx.executor())
             .await
             .map_err(|e| persistence_error("check durable reader capacity", e))?;
@@ -438,7 +398,7 @@ impl PersistenceStore {
             "SIGNED"
         };
         // Limit even on an oversized/corrupt legacy table; never hydrate all rows.
-        let count: i64 = sqlx::query_scalar(&format!("SELECT CAST(COUNT(*) AS {cast}) FROM (SELECT operation_id FROM {table} LIMIT {limit}) AS bounded_rows"))
+        let count: i64 = sqlx::query_scalar(&self.scoped(&format!("SELECT CAST(COUNT(*) AS {cast}) FROM (SELECT operation_id FROM {table} WHERE cluster_id = :cluster LIMIT {limit}) AS bounded_rows")))
             .fetch_one(tx.executor()).await.map_err(|e| persistence_error("check coordination capacity", e))?;
         if count >= limit {
             return Err(CoordinationError::Capacity);
@@ -458,15 +418,16 @@ impl PersistenceStore {
         } else {
             "tempest_group_readers"
         };
-        let values = self.coordination_sql("$1, $2, $3, $4, $5", "?, ?, ?, ?, ?");
-        sqlx::query(&format!("INSERT INTO {table} (operation_id, boot_profile, group_id, version_id, manifest_digest) VALUES ({values})"))
+        let values = self.dialect_sql("$1, $2, $3, $4, $5", "?, ?, ?, ?, ?");
+        sqlx::query(&self.scoped(&format!("INSERT INTO {table} (cluster_id, operation_id, boot_profile, group_id, version_id, manifest_digest) VALUES (:cluster, {values})")))
             .bind(&id.0).bind(&identity.profile).bind(&identity.group).bind(identity.version).bind(&identity.digest)
             .execute(tx.executor()).await.map_err(|e| persistence_error("insert coordination row", e))?;
         if !reservation {
-            let updated = sqlx::query(
+            let updated = sqlx::query(&self.scoped(
                 "UPDATE tempest_reader_capacity SET registered_count = registered_count + 1
-                 WHERE id = 1 AND registered_count >= 0 AND registered_count < 4096",
-            )
+                 WHERE cluster_id = :cluster AND id = 1
+                   AND registered_count >= 0 AND registered_count < 4096",
+            ))
             .execute(tx.executor())
             .await
             .map_err(|e| persistence_error("increment reader capacity", e))?;
@@ -501,25 +462,26 @@ impl PersistenceStore {
         } else {
             "tempest_group_readers"
         };
-        let parameter = self.coordination_sql("$1", "?");
-        let row = sqlx::query(&format!("SELECT boot_profile, group_id, version_id, manifest_digest FROM {table} WHERE operation_id = {parameter} FOR UPDATE"))
+        let parameter = self.dialect_sql("$1", "?");
+        let row = sqlx::query(&self.scoped(&format!("SELECT boot_profile, group_id, version_id, manifest_digest FROM {table} WHERE cluster_id = :cluster AND operation_id = {parameter} FOR UPDATE")))
             .bind(&id.0).fetch_optional(tx.executor()).await.map_err(|e| persistence_error("check coordination release", e))?;
         if let Some(row) = row {
             if !matches_identity(&row, identity)? {
                 return Err(CoordinationError::IdConflict);
             }
-            sqlx::query(&format!(
-                "DELETE FROM {table} WHERE operation_id = {parameter}"
-            ))
+            sqlx::query(&self.scoped(&format!(
+                "DELETE FROM {table} WHERE cluster_id = :cluster AND operation_id = {parameter}"
+            )))
             .bind(&id.0)
             .execute(tx.executor())
             .await
             .map_err(|e| persistence_error("release coordination row", e))?;
             if !reservation {
-                let updated = sqlx::query(
+                let updated = sqlx::query(&self.scoped(
                     "UPDATE tempest_reader_capacity SET registered_count = registered_count - 1
-                     WHERE id = 1 AND registered_count > 0 AND registered_count <= 4096",
-                )
+                     WHERE cluster_id = :cluster AND id = 1
+                       AND registered_count > 0 AND registered_count <= 4096",
+                ))
                 .execute(tx.executor())
                 .await
                 .map_err(|e| persistence_error("decrement reader capacity", e))?;

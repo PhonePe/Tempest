@@ -39,7 +39,9 @@ where
 }
 
 async fn fixture(url: &str) -> (PersistenceStore, IpAddr, BootChainPin) {
-    let store = PersistenceStore::connect(url).await.unwrap();
+    let store = PersistenceStore::connect(url, &Default::default())
+        .await
+        .unwrap();
     let profile = format!("pin-{}", uuid::Uuid::new_v4());
     let group = super::tests::version_group(&profile, "release", 1);
     store.persist_version_group(&group, 0).await.unwrap();

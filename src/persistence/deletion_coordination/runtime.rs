@@ -3,8 +3,10 @@
 
 //! Durable ordinary/deletion mode selection. Ordinary nodes cache startup admission;
 //! deletion-enabled nodes require an exclusive namespace lock for their lifetime.
-//! Old binaries must be stopped before migration: no SQL protocol can observe a
-//! reader that never participates. Reader rows and tombstones have no expiry.
+//! Every cluster has its own namespace row, so the mode and the exclusive lease
+//! are per cluster. Old binaries must be stopped before migration: no SQL
+//! protocol can observe a reader that never participates. Reader rows and
+//! tombstones have no expiry.
 
 use super::{
     BootChainPin, COORDINATION_TIMEOUT, CoordinationError, CoordinationId, DatabaseDialect,
@@ -17,22 +19,36 @@ use sha2::{Digest, Sha256};
 use std::sync::Arc;
 use tokio::sync::{Mutex, OwnedSemaphorePermit};
 
-const LEGACY_PROTOCOL: i32 = 1;
-const ORDINARY_PROTOCOL: i32 = 2;
-const DELETION_PROTOCOL: i32 = 3;
+/// No server of the cluster has selected a serving mode yet.
+pub(in crate::persistence) const UNSELECTED_PROTOCOL: i32 = 4;
+pub(in crate::persistence) const ORDINARY_PROTOCOL: i32 = 5;
+pub(in crate::persistence) const DELETION_PROTOCOL: i32 = 6;
 
-fn serving_protocol(protocol: i32, exclusive: bool) -> Result<i32, TempestError> {
-    let expected = if exclusive {
-        DELETION_PROTOCOL
+/// Pre-cluster namespace values and their replacements. The cluster migration
+/// rewrites every remaining old value. Binaries older than clusters accept
+/// only the old values, so they refuse to serve from a migrated namespace.
+pub(in crate::persistence) const PRE_CLUSTER_PROTOCOLS: [(i32, i32); 3] = [
+    (1, UNSELECTED_PROTOCOL),
+    (2, ORDINARY_PROTOCOL),
+    (3, DELETION_PROTOCOL),
+];
+
+fn serving_protocol(protocol: i32, exclusive: bool, cluster_id: &str) -> Result<i32, TempestError> {
+    let (expected, other) = if exclusive {
+        (DELETION_PROTOCOL, ORDINARY_PROTOCOL)
     } else {
-        ORDINARY_PROTOCOL
+        (ORDINARY_PROTOCOL, DELETION_PROTOCOL)
     };
-    if protocol == LEGACY_PROTOCOL || protocol == expected {
+    if protocol == UNSELECTED_PROTOCOL || protocol == expected {
         Ok(expected)
+    } else if protocol == other {
+        Err(TempestError::Persistence(format!(
+            "SQL serving mode differs from the durable namespace of cluster {cluster_id}; stop every serving node of that cluster before an explicit mode migration"
+        )))
     } else {
-        Err(TempestError::Persistence(
-            "SQL serving mode differs from the durable namespace; stop every serving node before an explicit mode migration".into(),
-        ))
+        Err(TempestError::Persistence(format!(
+            "unsupported SQL serving protocol {protocol} in the namespace of cluster {cluster_id}; stop every node and rerun migrations"
+        )))
     }
 }
 
@@ -146,18 +162,22 @@ impl PersistenceStore {
     /// Recover abandoned reader bookkeeping after every serving process is stopped.
     ///
     /// This offline operation opens its own store and requires the exclusive
-    /// deletion namespace in an existing coordination schema. It does not run
-    /// startup migrations or release retention. The confirmation is an operator
+    /// deletion namespace of an existing `cluster_id` in a coordination schema
+    /// of this binary's version. Only that cluster's readers are recovered;
+    /// other clusters may keep serving. It does not run startup migrations or
+    /// release retention. The confirmation is an operator
     /// assertion, not proof that a disconnected process has stopped sending bytes. Tombstones,
     /// reservations, releases, sessions and artifact bytes are never removed.
     ///
     /// # Errors
     ///
-    /// Refuses missing confirmation, ordinary namespaces, a live namespace owner,
-    /// oversized reader state, and database failures. An uncertain result may be
+    /// Refuses missing confirmation, another schema version, a nonexistent
+    /// cluster, ordinary namespaces, a live namespace owner, oversized reader
+    /// state, and database failures. An uncertain result may be
     /// retried only while all serving processes remain stopped.
     pub async fn recover_abandoned_readers(
         database_url: &str,
+        cluster_id: &crate::config::ClusterId,
         all_servers_stopped: bool,
     ) -> Result<u64, TempestError> {
         if !all_servers_stopped {
@@ -166,7 +186,8 @@ impl PersistenceStore {
                     .into(),
             ));
         }
-        let store = Self::connect_unmigrated(database_url).await?;
+        let store = Self::connect_unmigrated(database_url, cluster_id).await?;
+        store.require_current_cluster().await?;
         store.recover_reader_bookkeeping().await
     }
 
@@ -174,27 +195,35 @@ impl PersistenceStore {
         self.ensure_serving_admission(true).await?;
         coordination_deadline(async {
             let mut tx = self.begin_coordination().await?;
-            let rows = sqlx::query("SELECT operation_id FROM tempest_group_readers LIMIT 4097")
-                .fetch_all(tx.executor())
-                .await
-                .map_err(|error| persistence_error("inspect abandoned readers", error))?;
+            let rows = sqlx::query(&self.scoped(
+                "SELECT operation_id FROM tempest_group_readers
+                 WHERE cluster_id = :cluster LIMIT 4097",
+            ))
+            .fetch_all(tx.executor())
+            .await
+            .map_err(|error| persistence_error("inspect abandoned readers", error))?;
             if rows.len() > MAX_READERS as usize {
                 return Err(CoordinationError::Capacity);
             }
-            sqlx::query("DELETE FROM tempest_group_readers")
-                .execute(tx.executor())
-                .await
-                .map_err(|error| persistence_error("recover abandoned readers", error))?;
-            let updated =
-                sqlx::query("UPDATE tempest_reader_capacity SET registered_count = 0 WHERE id = 1")
-                    .execute(tx.executor())
-                    .await
-                    .map_err(|error| persistence_error("recover reader capacity", error))?;
+            sqlx::query(
+                &self.scoped("DELETE FROM tempest_group_readers WHERE cluster_id = :cluster"),
+            )
+            .execute(tx.executor())
+            .await
+            .map_err(|error| persistence_error("recover abandoned readers", error))?;
+            let updated = sqlx::query(&self.scoped(
+                "UPDATE tempest_reader_capacity SET registered_count = 0
+                 WHERE cluster_id = :cluster AND id = 1",
+            ))
+            .execute(tx.executor())
+            .await
+            .map_err(|error| persistence_error("recover reader capacity", error))?;
             // MySQL reports changed rows, so an already-zero count is valid too.
             if updated.rows_affected() == 0 {
-                let count: i64 = sqlx::query_scalar(
-                    "SELECT registered_count FROM tempest_reader_capacity WHERE id = 1",
-                )
+                let count: i64 = sqlx::query_scalar(&self.scoped(
+                    "SELECT registered_count FROM tempest_reader_capacity
+                     WHERE cluster_id = :cluster AND id = 1",
+                ))
                 .fetch_one(tx.executor())
                 .await
                 .map_err(|error| persistence_error("verify recovered reader capacity", error))?;
@@ -205,9 +234,10 @@ impl PersistenceStore {
                     .into());
                 }
             }
-            sqlx::query(
-                "UPDATE tempest_deletion_safety SET reader_tracking_exhausted = 0 WHERE id = 1",
-            )
+            sqlx::query(&self.scoped(
+                "UPDATE tempest_deletion_safety SET reader_tracking_exhausted = 0
+                 WHERE cluster_id = :cluster AND id = 1",
+            ))
             .execute(tx.executor())
             .await
             .map_err(|error| persistence_error("restore deletion tracking", error))?;
@@ -220,20 +250,46 @@ impl PersistenceStore {
         .map_err(coordination_error)
     }
 
-    pub(super) async fn migrate_ownership_index(&self) -> Result<(), TempestError> {
-        sqlx::query(
-            "CREATE TABLE IF NOT EXISTS tempest_managed_names (name_hash VARCHAR(64) PRIMARY KEY)",
-        )
+    /// Ownership and reader-capacity tables shared by every cluster.
+    pub(in crate::persistence) async fn migrate_ownership_schema(
+        &self,
+    ) -> Result<(), TempestError> {
+        let cluster = super::super::cluster_column_sql(self.dialect);
+        sqlx::query(&format!(
+            "CREATE TABLE IF NOT EXISTS tempest_managed_names (
+                cluster_id {cluster}, name_hash VARCHAR(64) NOT NULL,
+                PRIMARY KEY (cluster_id, name_hash))"
+        ))
         .execute(&self.pool)
         .await
         .map_err(|e| persistence_error("migrate managed names", e))?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS tempest_deletion_safety (id INTEGER PRIMARY KEY, reader_tracking_exhausted INTEGER NOT NULL, ownership_ready INTEGER NOT NULL)")
-            .execute(&self.pool).await.map_err(|e| persistence_error("migrate deletion safety", e))?;
-        sqlx::query("CREATE TABLE IF NOT EXISTS tempest_reader_capacity (id INTEGER PRIMARY KEY, registered_count BIGINT NOT NULL)")
-            .execute(&self.pool).await.map_err(|e| persistence_error("migrate reader capacity", e))?;
-        sqlx::query(self.coordination_sql(
-            "INSERT INTO tempest_deletion_safety VALUES (1, 0, 0) ON CONFLICT (id) DO NOTHING",
-            "INSERT IGNORE INTO tempest_deletion_safety VALUES (1, 0, 0)",
+        sqlx::query(&format!(
+            "CREATE TABLE IF NOT EXISTS tempest_deletion_safety (
+                cluster_id {cluster}, id INTEGER NOT NULL,
+                reader_tracking_exhausted INTEGER NOT NULL, ownership_ready INTEGER NOT NULL,
+                PRIMARY KEY (cluster_id, id))"
+        ))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| persistence_error("migrate deletion safety", e))?;
+        sqlx::query(&format!(
+            "CREATE TABLE IF NOT EXISTS tempest_reader_capacity (
+                cluster_id {cluster}, id INTEGER NOT NULL, registered_count BIGINT NOT NULL,
+                PRIMARY KEY (cluster_id, id))"
+        ))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| persistence_error("migrate reader capacity", e))?;
+        Ok(())
+    }
+
+    /// Creates this cluster's safety and capacity singletons and ownership index.
+    pub(super) async fn initialize_ownership_index(&self) -> Result<(), TempestError> {
+        sqlx::query(&self.scoped_sql(
+            "INSERT INTO tempest_deletion_safety (cluster_id, id, reader_tracking_exhausted, ownership_ready)
+             VALUES (:cluster, 1, 0, 0) ON CONFLICT (cluster_id, id) DO NOTHING",
+            "INSERT IGNORE INTO tempest_deletion_safety (cluster_id, id, reader_tracking_exhausted, ownership_ready)
+             VALUES (:cluster, 1, 0, 0)",
         ))
         .execute(&self.pool)
         .await
@@ -244,25 +300,26 @@ impl PersistenceStore {
             .await
             .map_err(|e| persistence_error("begin ownership migration", e))?;
         self.lock_state_revision_unchecked(&mut tx).await?;
-        let capacity: Option<i64> = sqlx::query_scalar(
-            "SELECT registered_count FROM tempest_reader_capacity WHERE id = 1 FOR UPDATE",
-        )
+        let capacity: Option<i64> = sqlx::query_scalar(&self.scoped(
+            "SELECT registered_count FROM tempest_reader_capacity
+             WHERE cluster_id = :cluster AND id = 1 FOR UPDATE",
+        ))
         .fetch_optional(tx.executor())
         .await
         .map_err(|e| persistence_error("inspect reader capacity migration", e))?;
         if capacity.is_none() {
-            let count: i64 = sqlx::query_scalar(self.coordination_sql(
-                "SELECT CAST(COUNT(*) AS BIGINT) FROM (SELECT operation_id FROM tempest_group_readers LIMIT 4097) AS readers",
-                "SELECT CAST(COUNT(*) AS SIGNED) FROM (SELECT operation_id FROM tempest_group_readers LIMIT 4097) AS readers",
+            let count: i64 = sqlx::query_scalar(&self.scoped_sql(
+                "SELECT CAST(COUNT(*) AS BIGINT) FROM (SELECT operation_id FROM tempest_group_readers WHERE cluster_id = :cluster LIMIT 4097) AS readers",
+                "SELECT CAST(COUNT(*) AS SIGNED) FROM (SELECT operation_id FROM tempest_group_readers WHERE cluster_id = :cluster LIMIT 4097) AS readers",
             )).fetch_one(tx.executor()).await.map_err(|e| persistence_error("initialize reader capacity", e))?;
             if count > MAX_READERS {
                 return Err(TempestError::Persistence(
                     "legacy durable reader state exceeds capacity".into(),
                 ));
             }
-            sqlx::query(self.coordination_sql(
-                "INSERT INTO tempest_reader_capacity (id, registered_count) VALUES (1, $1)",
-                "INSERT INTO tempest_reader_capacity (id, registered_count) VALUES (1, ?)",
+            sqlx::query(&self.scoped_sql(
+                "INSERT INTO tempest_reader_capacity (cluster_id, id, registered_count) VALUES (:cluster, 1, $1)",
+                "INSERT INTO tempest_reader_capacity (cluster_id, id, registered_count) VALUES (:cluster, 1, ?)",
             ))
             .bind(count)
             .execute(tx.executor())
@@ -283,17 +340,19 @@ impl PersistenceStore {
         &self,
         tx: &mut TracedTransaction<'_>,
     ) -> Result<(), TempestError> {
-        let protocol: i32 =
-            sqlx::query_scalar("SELECT protocol FROM tempest_serving_namespace WHERE id = 1")
-                .fetch_one(tx.executor())
-                .await
-                .map_err(|e| persistence_error("inspect ownership mode", e))?;
+        let protocol: i32 = sqlx::query_scalar(&self.scoped(
+            "SELECT protocol FROM tempest_serving_namespace WHERE cluster_id = :cluster AND id = 1",
+        ))
+        .fetch_one(tx.executor())
+        .await
+        .map_err(|e| persistence_error("inspect ownership mode", e))?;
         if protocol != DELETION_PROTOCOL {
             return Ok(());
         }
-        let ready: i32 =
-            sqlx::query_scalar("SELECT ownership_ready FROM tempest_deletion_safety WHERE id = 1")
-                .fetch_one(tx.executor())
+        let ready: i32 = sqlx::query_scalar(&self.scoped(
+            "SELECT ownership_ready FROM tempest_deletion_safety WHERE cluster_id = :cluster AND id = 1",
+        ))
+        .fetch_one(tx.executor())
                 .await
                 .map_err(|e| persistence_error("inspect ownership migration", e))?;
         if ready == 0 {
@@ -301,10 +360,12 @@ impl PersistenceStore {
                 ("tempest_version_groups", "files_json", true),
                 ("tempest_group_tombstones", "names_json", false),
             ] {
-                let rows = sqlx::query(&format!("SELECT {column} FROM {table} LIMIT 101"))
-                    .fetch_all(tx.executor())
-                    .await
-                    .map_err(|e| persistence_error("load ownership migration", e))?;
+                let rows = sqlx::query(&self.scoped(&format!(
+                    "SELECT {column} FROM {table} WHERE cluster_id = :cluster LIMIT 101"
+                )))
+                .fetch_all(tx.executor())
+                .await
+                .map_err(|e| persistence_error("load ownership migration", e))?;
                 if rows.len() > 100 {
                     return Err(TempestError::Persistence(
                         "ownership migration exceeds supported metadata bounds".into(),
@@ -336,7 +397,9 @@ impl PersistenceStore {
                     self.remember_managed_names(tx, &names).await?;
                 }
             }
-            sqlx::query("UPDATE tempest_deletion_safety SET ownership_ready = 1 WHERE id = 1")
+            sqlx::query(&self.scoped(
+                "UPDATE tempest_deletion_safety SET ownership_ready = 1 WHERE cluster_id = :cluster AND id = 1",
+            ))
                 .execute(tx.executor())
                 .await
                 .map_err(|e| persistence_error("complete ownership migration", e))?;
@@ -349,29 +412,33 @@ impl PersistenceStore {
         tx: &mut TracedTransaction<'_>,
         names: &[String],
     ) -> Result<(), TempestError> {
-        let protocol: i32 =
-            sqlx::query_scalar("SELECT protocol FROM tempest_serving_namespace WHERE id = 1")
-                .fetch_one(tx.executor())
-                .await
-                .map_err(|e| persistence_error("inspect managed ownership mode", e))?;
+        let protocol: i32 = sqlx::query_scalar(&self.scoped(
+            "SELECT protocol FROM tempest_serving_namespace WHERE cluster_id = :cluster AND id = 1",
+        ))
+        .fetch_one(tx.executor())
+        .await
+        .map_err(|e| persistence_error("inspect managed ownership mode", e))?;
         if protocol != DELETION_PROTOCOL {
             // A later stopped migration must include names published in ordinary mode.
-            sqlx::query("UPDATE tempest_deletion_safety SET ownership_ready = 0 WHERE id = 1")
+            sqlx::query(&self.scoped(
+                "UPDATE tempest_deletion_safety SET ownership_ready = 0 WHERE cluster_id = :cluster AND id = 1",
+            ))
                 .execute(tx.executor())
                 .await
                 .map_err(|e| persistence_error("defer managed ownership backfill", e))?;
             return Ok(());
         }
         for name in names {
-            sqlx::query(self.coordination_sql(
-                "INSERT INTO tempest_managed_names (name_hash) VALUES ($1) ON CONFLICT (name_hash) DO NOTHING",
-                "INSERT IGNORE INTO tempest_managed_names (name_hash) VALUES (?)",
+            sqlx::query(&self.scoped_sql(
+                "INSERT INTO tempest_managed_names (cluster_id, name_hash) VALUES (:cluster, $1)
+                 ON CONFLICT (cluster_id, name_hash) DO NOTHING",
+                "INSERT IGNORE INTO tempest_managed_names (cluster_id, name_hash) VALUES (:cluster, ?)",
             )).bind(hex::encode(Sha256::digest(name.as_bytes()))).execute(tx.executor()).await
                 .map_err(|e| persistence_error("retain managed ownership", e))?;
         }
-        let count: i64 = sqlx::query_scalar(self.coordination_sql(
-            "SELECT CAST(COUNT(*) AS BIGINT) FROM (SELECT name_hash FROM tempest_managed_names LIMIT 20001) AS names",
-            "SELECT CAST(COUNT(*) AS SIGNED) FROM (SELECT name_hash FROM tempest_managed_names LIMIT 20001) AS names",
+        let count: i64 = sqlx::query_scalar(&self.scoped_sql(
+            "SELECT CAST(COUNT(*) AS BIGINT) FROM (SELECT name_hash FROM tempest_managed_names WHERE cluster_id = :cluster LIMIT 20001) AS names",
+            "SELECT CAST(COUNT(*) AS SIGNED) FROM (SELECT name_hash FROM tempest_managed_names WHERE cluster_id = :cluster LIMIT 20001) AS names",
         )).fetch_one(tx.executor()).await.map_err(|e| persistence_error("check managed ownership capacity", e))?;
         if count > 20_000 {
             return Err(TempestError::Conflict(
@@ -400,9 +467,10 @@ impl PersistenceStore {
         };
         // Deliberately establish the first consistent read only AFTER probes
         // and a peer commit. An earlier snapshot would return a stale value.
-        let generation =
-            sqlx::query_scalar("SELECT generation FROM tempest_serving_generation WHERE id = 1")
-                .fetch_one(tx.executor())
+        let generation = sqlx::query_scalar(&self.scoped(
+            "SELECT generation FROM tempest_serving_generation WHERE cluster_id = :cluster AND id = 1",
+        ))
+        .fetch_one(tx.executor())
                 .await
                 .unwrap();
         (isolation, generation)
@@ -412,7 +480,7 @@ impl PersistenceStore {
     pub(super) async fn serving_connection_id(&self) -> i64 {
         let lease = self.serving.get().unwrap();
         let mut connection = lease.transaction.lock().await;
-        sqlx::query_scalar(self.coordination_sql(
+        sqlx::query_scalar(self.dialect_sql(
             "SELECT CAST(pg_backend_pid() AS BIGINT)",
             "SELECT CAST(CONNECTION_ID() AS SIGNED)",
         ))
@@ -455,6 +523,7 @@ impl PersistenceStore {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// Serving namespace, generation and tombstone tables shared by every cluster.
     pub(in crate::persistence) async fn migrate_serving_coordination(
         &self,
     ) -> Result<(), TempestError> {
@@ -462,6 +531,7 @@ impl PersistenceStore {
             DatabaseDialect::Postgres => "",
             DatabaseDialect::MySql => " ENGINE=InnoDB DEFAULT CHARSET=ascii COLLATE=ascii_bin",
         };
+        let cluster = super::super::cluster_column_sql(self.dialect);
         let exists = if self.dialect == DatabaseDialect::MySql {
             let count: i64 = sqlx::query_scalar(
                 "SELECT COUNT(*) FROM information_schema.tables
@@ -475,26 +545,19 @@ impl PersistenceStore {
             false
         };
         if !exists {
-            sqlx::query(&format!("CREATE TABLE IF NOT EXISTS tempest_serving_namespace (id INTEGER PRIMARY KEY, protocol INTEGER NOT NULL){suffix}"))
-                .execute(&self.pool).await.map_err(|e| persistence_error("migrate serving namespace", e))?;
-        }
-        // Do not write an existing namespace row: serving nodes hold it locked
-        // for their lifetime, and a new connection must reach admission refusal.
-        let initialized =
-            sqlx::query("SELECT protocol FROM tempest_serving_namespace WHERE id = 1")
-                .fetch_optional(&self.pool)
-                .await
-                .map_err(|e| persistence_error("inspect serving protocol", e))?;
-        if initialized.is_none() {
-            sqlx::query("INSERT INTO tempest_serving_namespace (id, protocol) VALUES (1, 1)")
-                .execute(&self.pool)
-                .await
-                .map_err(|e| persistence_error("initialize serving protocol", e))?;
+            sqlx::query(&format!(
+                "CREATE TABLE IF NOT EXISTS tempest_serving_namespace (
+                    cluster_id {cluster}, id INTEGER NOT NULL, protocol INTEGER NOT NULL,
+                    PRIMARY KEY (cluster_id, id)){suffix}"
+            ))
+            .execute(&self.pool)
+            .await
+            .map_err(|e| persistence_error("migrate serving namespace", e))?;
         }
         sqlx::query(&format!(
             "CREATE TABLE IF NOT EXISTS tempest_group_tombstones (
-            boot_profile VARCHAR(64) NOT NULL, group_id VARCHAR(128) NOT NULL,
-            names_json {} NOT NULL, PRIMARY KEY (boot_profile, group_id)){suffix}",
+            cluster_id {cluster}, boot_profile VARCHAR(64) NOT NULL, group_id VARCHAR(128) NOT NULL,
+            names_json {} NOT NULL, PRIMARY KEY (cluster_id, boot_profile, group_id)){suffix}",
             if self.dialect == DatabaseDialect::MySql {
                 "TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_bin"
             } else {
@@ -521,12 +584,47 @@ impl PersistenceStore {
         }
         // Separate from the lifetime-locked namespace row. Changes serialize
         // with admissions and control mutations on the state revision row.
-        sqlx::query("CREATE TABLE IF NOT EXISTS tempest_serving_generation (id INTEGER PRIMARY KEY, generation BIGINT NOT NULL)")
-            .execute(&self.pool).await.map_err(|e| persistence_error("migrate serving generation", e))?;
-        sqlx::query(self.coordination_sql(
-            "INSERT INTO tempest_serving_generation (id, generation) VALUES (1, 0) ON CONFLICT (id) DO NOTHING",
-            "INSERT IGNORE INTO tempest_serving_generation (id, generation) VALUES (1, 0)",
-        )).execute(&self.pool).await.map_err(|e| persistence_error("initialize serving generation", e))?;
+        sqlx::query(&format!(
+            "CREATE TABLE IF NOT EXISTS tempest_serving_generation (
+                cluster_id {cluster}, id INTEGER NOT NULL, generation BIGINT NOT NULL,
+                PRIMARY KEY (cluster_id, id))"
+        ))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| persistence_error("migrate serving generation", e))?;
+        Ok(())
+    }
+
+    /// Creates this cluster's namespace and generation rows when absent.
+    pub(in crate::persistence) async fn initialize_serving_coordination(
+        &self,
+    ) -> Result<(), TempestError> {
+        // Do not write an existing namespace row: serving nodes hold it locked
+        // for their lifetime, and a new connection must reach admission refusal.
+        let initialized = sqlx::query(&self.scoped(
+            "SELECT protocol FROM tempest_serving_namespace WHERE cluster_id = :cluster AND id = 1",
+        ))
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| persistence_error("inspect serving protocol", e))?;
+        if initialized.is_none() {
+            sqlx::query(&self.scoped_sql(
+                "INSERT INTO tempest_serving_namespace (cluster_id, id, protocol) VALUES (:cluster, 1, $1)",
+                "INSERT INTO tempest_serving_namespace (cluster_id, id, protocol) VALUES (:cluster, 1, ?)",
+            ))
+            .bind(UNSELECTED_PROTOCOL)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| persistence_error("initialize serving protocol", e))?;
+        }
+        sqlx::query(&self.scoped_sql(
+            "INSERT INTO tempest_serving_generation (cluster_id, id, generation) VALUES (:cluster, 1, 0)
+             ON CONFLICT (cluster_id, id) DO NOTHING",
+            "INSERT IGNORE INTO tempest_serving_generation (cluster_id, id, generation) VALUES (:cluster, 1, 0)",
+        ))
+        .execute(&self.pool)
+        .await
+        .map_err(|e| persistence_error("initialize serving generation", e))?;
         Ok(())
     }
 
@@ -556,16 +654,20 @@ impl PersistenceStore {
         exclusive: bool,
     ) -> Result<(), TempestError> {
         let deadline = tokio::time::Instant::now() + COORDINATION_TIMEOUT;
-        let statement =
-            "SELECT protocol FROM tempest_serving_namespace WHERE id = 1 FOR UPDATE NOWAIT";
+        // One row per cluster: the lease and the mode are exclusive per cluster only.
+        let statement = self.scoped(
+            "SELECT protocol FROM tempest_serving_namespace
+             WHERE cluster_id = :cluster AND id = 1 FOR UPDATE NOWAIT",
+        );
+        let statement = statement.as_str();
         let lease = tokio::time::timeout_at(deadline, self.serving.get_or_try_init(|| async {
             let mut mode_tx = self.pool.begin().await.map_err(|e| persistence_error("begin serving mode", e))?;
             let protocol: i32 = sqlx::query_scalar(statement).fetch_one(mode_tx.executor()).await
-                .map_err(|e| persistence_error("acquire serving namespace (another server may own it)", e))?;
-            let selected = serving_protocol(protocol, exclusive)?;
-            if !exclusive && protocol == LEGACY_PROTOCOL {
+                .map_err(|e| persistence_error(&format!("acquire serving namespace of cluster {} (another server may own it)", self.cluster_id), e))?;
+            let selected = serving_protocol(protocol, exclusive, self.cluster_id.as_str())?;
+            if !exclusive && protocol == UNSELECTED_PROTOCOL {
                 for table in ["tempest_group_readers", "tempest_group_deletion_reservations", "tempest_group_tombstones"] {
-                    let row = sqlx::query(&format!("SELECT 1 FROM {table} LIMIT 1"))
+                    let row = sqlx::query(&self.scoped(&format!("SELECT 1 FROM {table} WHERE cluster_id = :cluster LIMIT 1")))
                         .fetch_optional(mode_tx.executor()).await.map_err(|e| persistence_error("inspect prior deletion state", e))?;
                     if row.is_some() {
                         return Err(TempestError::Persistence("namespace contains deletion history; coordinated deletion mode is required".into()));
@@ -573,9 +675,9 @@ impl PersistenceStore {
                 }
             }
             if protocol != selected {
-                sqlx::query(self.coordination_sql(
-                    "UPDATE tempest_serving_namespace SET protocol = $1 WHERE id = 1",
-                    "UPDATE tempest_serving_namespace SET protocol = ? WHERE id = 1",
+                sqlx::query(&self.scoped_sql(
+                    "UPDATE tempest_serving_namespace SET protocol = $1 WHERE cluster_id = :cluster AND id = 1",
+                    "UPDATE tempest_serving_namespace SET protocol = ? WHERE cluster_id = :cluster AND id = 1",
                 )).bind(selected).execute(mode_tx.executor()).await.map_err(|e| persistence_error("persist serving mode", e))?;
             }
             mode_tx.commit().await.map_err(|e| persistence_error("commit serving mode", e))?;
@@ -591,13 +693,13 @@ impl PersistenceStore {
             let mut tx = self.pool.begin().await.map_err(|e| persistence_error("begin serving lease", e))?;
             let protocol: i32 = sqlx::query_scalar(statement).fetch_one(tx.executor()).await
                 .map_err(|e| persistence_error("acquire exclusive serving lease", e))?;
-            serving_protocol(protocol, true)?;
+            serving_protocol(protocol, true, self.cluster_id.as_str())?;
             let mut generation_tx = self.pool.begin().await.map_err(|e| persistence_error("begin serving generation", e))?;
             self.lock_state_revision_unchecked(&mut generation_tx).await?;
             self.backfill_ownership_index(&mut generation_tx).await?;
-            sqlx::query("UPDATE tempest_serving_generation SET generation = generation + 1 WHERE id = 1")
+            sqlx::query(&self.scoped("UPDATE tempest_serving_generation SET generation = generation + 1 WHERE cluster_id = :cluster AND id = 1"))
                 .execute(generation_tx.executor()).await.map_err(|e| persistence_error("advance serving generation", e))?;
-            let generation: i64 = sqlx::query_scalar("SELECT generation FROM tempest_serving_generation WHERE id = 1 FOR UPDATE")
+            let generation: i64 = sqlx::query_scalar(&self.scoped("SELECT generation FROM tempest_serving_generation WHERE cluster_id = :cluster AND id = 1 FOR UPDATE"))
                 .fetch_one(generation_tx.executor()).await.map_err(|e| persistence_error("capture serving generation", e))?;
             generation_tx.commit().await.map_err(|e| persistence_error("commit serving generation", e))?;
             Ok(ServingLease { exclusive, generation, transaction: Mutex::new(Some(tx)),
@@ -684,9 +786,10 @@ impl PersistenceStore {
             return Ok(());
         }
         self.ensure_serving_admission(lease.exclusive).await?;
-        let current: i64 = sqlx::query_scalar(
-            "SELECT generation FROM tempest_serving_generation WHERE id = 1 FOR UPDATE",
-        )
+        let current: i64 = sqlx::query_scalar(&self.scoped(
+            "SELECT generation FROM tempest_serving_generation
+             WHERE cluster_id = :cluster AND id = 1 FOR UPDATE",
+        ))
         .fetch_one(tx.executor())
         .await
         .map_err(|e| persistence_error("check serving generation", e))?;
@@ -733,9 +836,9 @@ impl PersistenceStore {
         profile: &str,
         group: &str,
     ) -> Result<(), TempestError> {
-        let row = sqlx::query(self.coordination_sql(
-            "SELECT group_id FROM tempest_group_tombstones WHERE boot_profile = $1 AND group_id = $2 FOR UPDATE",
-            "SELECT group_id FROM tempest_group_tombstones WHERE boot_profile = ? AND group_id = ? FOR UPDATE",
+        let row = sqlx::query(&self.scoped_sql(
+            "SELECT group_id FROM tempest_group_tombstones WHERE cluster_id = :cluster AND boot_profile = $1 AND group_id = $2 FOR UPDATE",
+            "SELECT group_id FROM tempest_group_tombstones WHERE cluster_id = :cluster AND boot_profile = ? AND group_id = ? FOR UPDATE",
         )).bind(profile).bind(group).fetch_optional(tx.executor()).await
             .map_err(|e| persistence_error("check deletion tombstone", e))?;
         if row.is_some() {
@@ -789,8 +892,9 @@ impl PersistenceStore {
                 "group has a durable deletion reservation",
             ),
         ] {
-            let statement =
-                format!("SELECT group_id FROM {table} WHERE {predicates} LIMIT 1 FOR UPDATE");
+            let statement = self.scoped(&format!(
+                "SELECT group_id FROM {table} WHERE cluster_id = :cluster AND ({predicates}) LIMIT 1 FOR UPDATE"
+            ));
             let mut query = sqlx::query(&statement);
             for (profile, group) in groups {
                 query = query.bind(*profile).bind(*group);
@@ -822,9 +926,9 @@ impl PersistenceStore {
                 .begin_coordination()
                 .await
                 .map_err(coordination_error)?;
-            let owned = sqlx::query(self.coordination_sql(
-                "SELECT name_hash FROM tempest_managed_names WHERE name_hash = $1",
-                "SELECT name_hash FROM tempest_managed_names WHERE name_hash = ?",
+            let owned = sqlx::query(&self.scoped_sql(
+                "SELECT name_hash FROM tempest_managed_names WHERE cluster_id = :cluster AND name_hash = $1",
+                "SELECT name_hash FROM tempest_managed_names WHERE cluster_id = :cluster AND name_hash = ?",
             ))
             .bind(hex::encode(Sha256::digest(name.as_bytes())))
             .fetch_optional(tx.executor())
@@ -888,14 +992,14 @@ impl PersistenceStore {
             if group.files.len() > 100 || names.len() > 32 * 1024 {
                 return Err(CoordinationError::Capacity);
             }
-            sqlx::query(self.coordination_sql(
-                "INSERT INTO tempest_group_tombstones (boot_profile, group_id, names_json) VALUES ($1, $2, $3)",
-                "INSERT INTO tempest_group_tombstones (boot_profile, group_id, names_json) VALUES (?, ?, ?)",
+            sqlx::query(&self.scoped_sql(
+                "INSERT INTO tempest_group_tombstones (cluster_id, boot_profile, group_id, names_json) VALUES (:cluster, $1, $2, $3)",
+                "INSERT INTO tempest_group_tombstones (cluster_id, boot_profile, group_id, names_json) VALUES (:cluster, ?, ?, ?)",
             )).bind(&identity.profile).bind(&identity.group).bind(names).execute(tx.executor()).await
                 .map_err(|e| persistence_error("persist ownership tombstone", e))?;
-            let removed = sqlx::query(self.coordination_sql(
-                "DELETE FROM tempest_version_groups WHERE boot_profile = $1 AND group_id = $2 AND version_id = $3 AND manifest_digest = $4 AND active = FALSE",
-                "DELETE FROM tempest_version_groups WHERE boot_profile = ? AND group_id = ? AND version_id = ? AND manifest_digest = ? AND active = FALSE",
+            let removed = sqlx::query(&self.scoped_sql(
+                "DELETE FROM tempest_version_groups WHERE cluster_id = :cluster AND boot_profile = $1 AND group_id = $2 AND version_id = $3 AND manifest_digest = $4 AND active = FALSE",
+                "DELETE FROM tempest_version_groups WHERE cluster_id = :cluster AND boot_profile = ? AND group_id = ? AND version_id = ? AND manifest_digest = ? AND active = FALSE",
             )).bind(&identity.profile).bind(&identity.group).bind(identity.version).bind(&identity.digest)
                 .execute(tx.executor()).await.map_err(|e| persistence_error("delete retained SQL group", e))?;
             if removed.rows_affected() != 1 { return Err(CoordinationError::IdentityChanged); }
@@ -1065,17 +1169,44 @@ mod mode_tests {
     #[test]
     fn serving_modes_require_an_explicit_stopped_transition() {
         assert_eq!(
-            serving_protocol(LEGACY_PROTOCOL, false).unwrap(),
+            serving_protocol(UNSELECTED_PROTOCOL, false, "cl1").unwrap(),
             ORDINARY_PROTOCOL
         );
         assert_eq!(
-            serving_protocol(LEGACY_PROTOCOL, true).unwrap(),
+            serving_protocol(UNSELECTED_PROTOCOL, true, "cl1").unwrap(),
             DELETION_PROTOCOL
         );
-        assert!(serving_protocol(ORDINARY_PROTOCOL, false).is_ok());
-        assert!(serving_protocol(DELETION_PROTOCOL, true).is_ok());
-        assert!(serving_protocol(ORDINARY_PROTOCOL, true).is_err());
-        assert!(serving_protocol(DELETION_PROTOCOL, false).is_err());
-        assert!(serving_protocol(99, true).is_err());
+        assert!(serving_protocol(ORDINARY_PROTOCOL, false, "cl1").is_ok());
+        assert!(serving_protocol(DELETION_PROTOCOL, true, "cl1").is_ok());
+        let mismatch = serving_protocol(ORDINARY_PROTOCOL, true, "cl1").unwrap_err();
+        assert!(mismatch.to_string().contains("cluster cl1"), "{mismatch}");
+        assert!(serving_protocol(DELETION_PROTOCOL, false, "cl1").is_err());
+        assert!(serving_protocol(99, true, "cl1").is_err());
+        // Values written by pre-cluster binaries must never be served directly.
+        for (old, new) in PRE_CLUSTER_PROTOCOLS {
+            assert!(serving_protocol(old, false, "cl1").is_err());
+            assert!(serving_protocol(old, true, "cl1").is_err());
+            assert_ne!(old, new);
+        }
+    }
+
+    /// The pre-cluster `serving_protocol` accepted exactly 1, 2 and 3. Every
+    /// value this binary persists must be outside that set, so an old binary
+    /// refuses a migrated or newly created namespace instead of serving it.
+    #[test]
+    fn persisted_protocols_are_rejected_by_pre_cluster_binaries() {
+        fn pre_cluster_serving_protocol(protocol: i32, exclusive: bool) -> bool {
+            let expected = if exclusive { 3 } else { 2 };
+            protocol == 1 || protocol == expected
+        }
+        for protocol in [UNSELECTED_PROTOCOL, ORDINARY_PROTOCOL, DELETION_PROTOCOL] {
+            assert!(!pre_cluster_serving_protocol(protocol, false));
+            assert!(!pre_cluster_serving_protocol(protocol, true));
+        }
+        let replaced: Vec<_> = PRE_CLUSTER_PROTOCOLS.iter().map(|(_, new)| *new).collect();
+        assert_eq!(
+            replaced,
+            [UNSELECTED_PROTOCOL, ORDINARY_PROTOCOL, DELETION_PROTOCOL]
+        );
     }
 }

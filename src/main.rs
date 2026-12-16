@@ -62,13 +62,29 @@ struct Cli {
     #[arg(long, conflicts_with_all = ["check_config", "print_effective_config"], requires = "confirm_all_servers_stopped")]
     recover_sql_readers: bool,
 
-    /// Assert that every server sharing this database has been stopped and fenced
+    /// Assert that every server of the configured cluster has been stopped and fenced
     #[arg(long, requires = "recover_sql_readers")]
     confirm_all_servers_stopped: bool,
+
+    /// Create the configured persistence.cluster_id in the SQL database, then exit
+    #[arg(long, conflicts_with_all = ["check_config", "print_effective_config", "recover_sql_readers"])]
+    create_sql_cluster: bool,
+}
+
+/// The SQL database URL of an offline persistence command or serving startup.
+fn sql_database_url(config: &TempestConfig) -> anyhow::Result<&str> {
+    config
+        .persistence
+        .database_url
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("persistence.database_url is required"))
 }
 
 fn load_effective_config(cli: &Cli) -> anyhow::Result<TempestConfig> {
-    if (cli.check_config || cli.print_effective_config || cli.recover_sql_readers)
+    if (cli.check_config
+        || cli.print_effective_config
+        || cli.recover_sql_readers
+        || cli.create_sql_cluster)
         && !cli.config.exists()
     {
         anyhow::bail!(
@@ -159,17 +175,26 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if cli.create_sql_cluster {
+        if !config.persistence.enabled {
+            anyhow::bail!("cluster creation requires enabled persistence");
+        }
+        PersistenceStore::create_cluster(
+            sql_database_url(&config)?,
+            &config.persistence.cluster_id,
+        )
+        .await?;
+        println!("cluster_id={}", config.persistence.cluster_id);
+        return Ok(());
+    }
+
     if cli.recover_sql_readers {
         if !config.persistence.enabled || !config.persistence.coordinated_deletion {
             anyhow::bail!("reader recovery requires enabled persistence and coordinated deletion");
         }
-        let database_url = config
-            .persistence
-            .database_url
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("persistence.database_url is required"))?;
         let recovered = PersistenceStore::recover_abandoned_readers(
-            database_url,
+            sql_database_url(&config)?,
+            &config.persistence.cluster_id,
             cli.confirm_all_servers_stopped,
         )
         .await?;
@@ -215,12 +240,9 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let persistence = if config.persistence.enabled {
-        let database_url = config
-            .persistence
-            .database_url
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("persistence.database_url is required"))?;
-        let store = PersistenceStore::connect(database_url).await?;
+        let store =
+            PersistenceStore::connect(sql_database_url(&config)?, &config.persistence.cluster_id)
+                .await?;
         Some(std::sync::Arc::new(store))
     } else {
         None

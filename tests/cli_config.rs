@@ -79,6 +79,65 @@ fn print_effective_config_redacts_secrets_and_does_not_start_services() {
     assert!(stdout.contains("example = \"<redacted>\""));
     assert!(stdout.contains("listener_shards = "));
     assert!(!stdout.contains("listener_shards = 0"));
+    assert!(stdout.contains("cluster_id = \"default\""));
+    assert!(!root.exists());
+}
+
+#[test]
+fn check_config_rejects_an_invalid_persistence_cluster_id() {
+    let directory = tempfile::tempdir().unwrap();
+    let config_path = directory.path().join("tempest.toml");
+    for (cluster_id, valid) in [("site1-cl1", true), ("SITE1/cl1", false)] {
+        std::fs::write(
+            &config_path,
+            format!(
+                "[api]\nallow_insecure_loopback = true\n\
+                 [persistence]\ncluster_id = '{cluster_id}'\n"
+            ),
+        )
+        .unwrap();
+
+        let output = tempest_command()
+            .args(["--config", config_path.to_str().unwrap(), "--check-config"])
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.success(), valid, "{cluster_id}");
+        if !valid {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("persistence.cluster_id"));
+        }
+    }
+}
+
+#[test]
+fn create_sql_cluster_requires_persistence_and_never_serves() {
+    let directory = tempfile::tempdir().unwrap();
+    let config_path = directory.path().join("tempest.toml");
+    let root = directory.path().join("root");
+    std::fs::write(
+        &config_path,
+        format!(
+            "[server]\nroot = '{}'\n[api]\nallow_insecure_loopback = true\n\
+             [persistence]\ncluster_id = 'cl1'\n",
+            root.display()
+        ),
+    )
+    .unwrap();
+
+    let output = tempest_command()
+        .args([
+            "--config",
+            config_path.to_str().unwrap(),
+            "--create-sql-cluster",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr)
+            .contains("cluster creation requires enabled persistence")
+    );
     assert!(!root.exists());
 }
 

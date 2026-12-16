@@ -18,6 +18,30 @@ All notable changes to Tempest are documented here. The format follows
   and forwarding headers are rejected. Incoming trace context can thus reach
   request logs. The hook cannot change routing, requests, responses, or
   security.
+- Per-cluster SQL persistence. A cluster is the group of Tempest nodes that
+  share one control-state namespace, selected by `persistence.cluster_id`
+  (default `default`, `^[a-z0-9][a-z0-9_-]{0,63}$`, rejected when the
+  configuration is parsed).
+  Several clusters can share one PostgreSQL or MySQL database with independent
+  releases, activation, profile and state revisions, boot sessions, retention,
+  serving mode and deletion lease, readers, reservations, tombstones, and
+  managed names. A node reads and writes only its own cluster's rows. Limits,
+  including the 100 retained groups, session load limit, 4,096 readers, 20,000
+  managed names, and 100 tombstones, apply per cluster. `default` starts
+  implicitly only in a database that holds no cluster yet; every other
+  cluster, and `default` once another cluster exists, is created once with
+  `tempest --create-sql-cluster` (`PersistenceStore::create_cluster`). Startup
+  refuses a cluster that does not exist, so a mistyped or dropped ID fails
+  instead of starting empty. Creation never upgrades a pre-cluster database;
+  in a new database any cluster can be created without `default`. The cluster
+  ID is logged at startup.
+- SQL schema version. `tempest_schema_version` records the shared schema
+  version. Startup refuses a database migrated by a newer binary, offline
+  reader recovery requires the exact version, and every snapshot refresh and
+  durable write checks it with a non-locking read, so a node left running
+  after another binary migrates the database stops writing at once and fails
+  closed once its snapshot exceeds `persistence.max_snapshot_age_secs`.
+
 - Explicit release inheritance. A deploy request may declare
   `inherits: {from, names}`; only the declared names resolve from the base
   profile's release, every other missing name still fails closed, and there is
@@ -50,6 +74,32 @@ All notable changes to Tempest are documented here. The format follows
 
 ### Changed
 
+- SQL schema: every `tempest_*` table gains a leading `cluster_id` key column;
+  existing rows join cluster `default`. Reservation operation IDs are unique
+  per cluster, and the four secondary indexes are rebuilt with `cluster_id`
+  leading under their existing names, so pre-cluster binaries never recreate
+  them. The migration is idempotent and resumable but requires stopping every
+  node that shares the database, and is one-way: roll back by restoring a
+  backup. Startups skip catalog inspection once the schema version is current.
+  `cluster_id` keeps no column default after the backfill and carries
+  `CHECK (cluster_id <> '')`, so a statement that omits it, such as one from a
+  pre-cluster node left running, fails or, under MySQL `INSERT IGNORE`, writes
+  nothing. MySQL requires 8.0.16 or later to enforce the check, and MariaDB
+  10.6 or later (which also makes each migration `ALTER TABLE` crash-safe);
+  before any DDL, startup refuses an older server by version (or
+  MariaDB with `check_constraint_checks` off), and every startup probes
+  enforcement and refuses a schema or server that does not enforce it.
+  Migration DDL waits at most 30 seconds for a table lock, then
+  fails naming the table.
+- Durable serving protocol values change to 4 (unselected), 5 (ordinary), and
+  6 (coordinated deletion); pre-cluster binaries refuse a migrated database.
+  The offline ordinary-to-deletion migration statement now names the cluster.
+- `PersistenceStore::connect` and `PersistenceStore::recover_abandoned_readers`
+  take a `&config::ClusterId`; `connect` refuses a cluster that does not exist,
+  except `default` in a database without clusters. `PersistenceConfig::cluster_id` is a
+  `ClusterId`, which only parsing or `Default` can construct.
+  `PersistenceStore::create_cluster` and `PersistenceStore::cluster_id` are
+  added.
 - `BootChainManifest` gains `inherits`, `BootSessionEntry` gains
   `pinned_base_chain`, and `DeliveryIdentity` gains `served_from_profile`;
   Rust struct literals constructing these public types must add the new field.
