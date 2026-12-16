@@ -105,14 +105,21 @@ implementation must still reject any active/pinned dependency and never cascade.
 
 ## SQL single-serving-node metadata deletion
 
-Enable `persistence.coordinated_deletion = true` on the one serving process.
-Stop and fence every other server and credential sharing the database first so
-they cannot return; running an ordinary-mode server alongside a coordinated
-server is unsupported. Do not treat the configuration flag as evidence that the
+Enable `persistence.coordinated_deletion = true` on the one serving process of
+a cluster (`persistence.cluster_id`). Stop and fence every other server and
+credential of that cluster first so they cannot return; running an
+ordinary-mode server alongside a coordinated server of the same cluster is
+unsupported. Every cluster sharing a database has its own namespace row, mode,
+lease, generation, readers, reservations, tombstones, and managed names, so
+`cl1` may run deletion mode while `cl2` runs ordinary mode, and neither's
+fences block the other. Do not treat the configuration flag as evidence that the
 mode migration described below has occurred.
 
-Every SQL server selects a durable database mode before serving: ordinary mode
-(protocol 2) or coordinated-deletion mode (protocol 3), recorded on first startup.
+Every SQL server selects a durable mode for its cluster before serving:
+ordinary mode (protocol 5) or coordinated-deletion mode (protocol 6), recorded
+on the cluster's first startup. A new cluster's namespace starts unselected
+(protocol 4). Binaries released before clusters used 1, 2, and 3; the cluster
+migration rewrites those values, and such binaries refuse every other value.
 Ordinary mode releases its startup lock and
 caches admission: downloads do not probe a lease, register readers, or scan
 ownership metadata. Ordinary instances may coexist. A failed background refresh
@@ -127,7 +134,7 @@ instantaneous. Zero cannot disable this bound. Initial hydration and durable
 mutations still require SQL success. Invalid new snapshots and failed refreshes
 never advance the validation time.
 
-Reader capacity is maintained by a durable singleton counter under the same
+Reader capacity is maintained by a durable per-cluster counter under the same
 state-revision transaction as insertion, exact release, and offline recovery.
 Duplicate registrations/releases and rolled-back operations do not change the
 count. Session batches deduplicate up to 32 `(profile, group)` pairs
@@ -136,9 +143,10 @@ MySQL startup inspects the namespace table instead of issuing DDL
 against the lifetime-locked namespace; standalone control-plane clients can
 connect while the serving owner remains active.
 
-Deletion mode holds an exclusive namespace lock on one dedicated transaction
-for process life. A competing updated server or a server configured for a
-different mode fails startup/admission. Deletion admission probes that same
+Deletion mode holds an exclusive lock on its cluster's namespace row in one
+dedicated transaction for process life. A competing updated server of the same
+cluster, or one configured for a different mode, fails startup/admission with an
+error naming the cluster. Servers of other clusters are unaffected. Deletion admission probes that same
 connection; loss poisons admission until restart, never silently reconnects.
 One five-second admission deadline covers namespace initialization and waiting
 for the shared lease-connection mutex. Waiting requests time out without
@@ -161,21 +169,23 @@ timeouts can therefore stop this opt-in profile; it is not an HA deletion
 protocol or a physical-file barrier. Configure database transaction timeouts
 accordingly. No download is allowed to bypass a lost deletion-mode fence.
 
-For an already-initialized ordinary-mode database, changing the flag alone is
-refused. Stop and fence every server and any restart automation, verify that no
-reader can resume, and back up the control database. An authorized database
-operator may then run this explicit one-way migration, checking that exactly
-one row changed, before starting the single deletion-enabled server:
+For an already-initialized ordinary-mode cluster, changing the flag alone is
+refused. Stop and fence every server of that cluster and any restart
+automation, verify that no reader can resume, and back up the control database.
+An authorized database operator may then run this explicit one-way migration
+for that cluster only (here `cl1`), checking that exactly one row changed,
+before starting the single deletion-enabled server:
 
 ```sql
-UPDATE tempest_serving_namespace SET protocol = 3 WHERE id = 1 AND protocol = 2;
+UPDATE tempest_serving_namespace SET protocol = 6
+WHERE cluster_id = 'cl1' AND id = 1 AND protocol = 5;
 ```
 
-Do not run this while any ordinary node can still serve: ordinary nodes cache
-their admission and cannot observe a forced live mode change. Returning to
-ordinary mode after deletion history exists is not supported in place. Never
-reset the protocol to 1 or clear reservations, safety markers, or tombstones to
-force a startup. Mode migration is an offline operator responsibility, not an
+Do not run this while any ordinary node of the cluster can still serve:
+ordinary nodes cache their admission and cannot observe a forced live mode
+change. Returning to ordinary mode after deletion history exists is not
+supported in place. Never reset the protocol to 4 (or a pre-cluster value) or
+clear reservations, safety markers, or tombstones to force a startup. Mode migration is an offline operator responsibility, not an
 automatic rolling-upgrade or per-deletion operation.
 
 An exclusive startup advances a durable serving generation under the shared
@@ -264,7 +274,7 @@ orphan recovery is shipped.
 
 ### Offline Reader Recovery
 
-First stop and fence **every** serving process sharing the database, including
+First stop and fence **every** serving process of the configured cluster, including
 disconnected instances that might still be delivering bytes. Loss of a namespace
 lock or an empty session table is not proof that those transfers have stopped.
 Back up the control database and retain the evidence of exclusion before running:
@@ -274,10 +284,13 @@ tempest --config config/tempest.toml --recover-sql-readers --confirm-all-servers
 ```
 
 The command requires the `sql-persistence` build, configured persistence, and
-`coordinated_deletion = true`. It never starts TFTP or HTTP listeners. It acquires
-the exclusive deletion namespace and refuses a live owner or ordinary-mode
-namespace. In one revision-locked transaction it removes at most 4096 abandoned
-reader rows and resets the exhausted-reader safety marker. It prints
+`coordinated_deletion = true`. It never starts TFTP or HTTP listeners. It acts
+on the configured `persistence.cluster_id` only, which must already exist;
+other clusters may keep serving. It refuses a database whose schema version
+differs from the binary's. It acquires that cluster's exclusive deletion namespace and refuses a
+live owner or ordinary-mode namespace. In one revision-locked transaction it
+removes at most 4096 abandoned reader rows of the cluster and resets its
+exhausted-reader safety marker. It prints
 `recovered_readers=N`. Oversized state is refused rather than silently truncated.
 Recovery requires the existing SQL coordination schema; it does not run startup
 migrations or release-history retention, including before refusing admission.
@@ -285,7 +298,8 @@ The all-servers-stopped flag is an operator assertion, not an automatic check of
 disconnected processes.
 
 Reservations, tombstones, managed-name fences, releases, sessions and artifact
-bytes are preserved. Recovery does not reclaim the permanent 100-deletion budget.
+bytes are preserved. Recovery does not reclaim the cluster's permanent
+100-deletion budget.
 After an uncertain result, keep all serving processes stopped and repeat the same
 offline command; do not infer success from a timeout. Restart serving only after
 successful recovery. Rust compositions can use

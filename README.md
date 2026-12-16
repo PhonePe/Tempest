@@ -563,12 +563,26 @@ cargo build --release --features sql-persistence
 [persistence]
 enabled = true
 database_url = "env:TEMPEST_DATABASE_URL"
+cluster_id = "default"
 sync_interval_secs = 5
 ```
 
 A default build fails startup when `persistence.enabled = true`; it never
 silently falls back to volatile state.
 
+- **Clusters:** several clusters (groups of nodes) may share one database.
+  `persistence.cluster_id` (default `default`, `^[a-z0-9][a-z0-9_-]{0,63}$`)
+  selects an independent control-state namespace: releases, activation,
+  revisions, boot sessions, retention, serving mode, and deletion state. A node
+  reads and writes only its own cluster's rows; limits apply per cluster.
+  Single-cluster deployments need no change; create any other cluster once with
+  `tempest --create-sql-cluster`, and startup refuses one that was never
+  created, including an implicit `default` once another cluster exists. See
+  [multiple clusters on one database](DEPLOYMENT.md#multiple-clusters-on-one-database).
+- **Schema version:** startup refuses a database migrated by a newer binary,
+  and every snapshot refresh and durable write checks the version, so a node
+  left running across another binary's migration stops writing and reports
+  `STALE` once its snapshot ages out.
 - **Snapshot freshness:** SQL refresh failures retain the last validated
   snapshot for at most `persistence.max_snapshot_age_secs` (default 300
   seconds, range 1-86400, greater than the ordinary sync interval). At that age
@@ -580,14 +594,14 @@ silently falls back to volatile state.
   Ordinary SQL publication does not consume the deletion-mode name budget.
 - **Deletion mode:** inactive, unpinned group/manifest metadata can be deleted
   with `persistence.coordinated_deletion = true`. A database-held exclusive
-  namespace lock enforces one updated serving process, while durable reader
+  namespace lock enforces one updated serving process per cluster, while durable reader
   registrations, identity-CAS deletion and permanent tombstones preserve
   safety. Other SQL profiles refuse deletion. Bytes are never removed;
   abandoned reader rows block until reviewed offline recovery. Reader-row
   exhaustion durably disables deletion, not serving; 100 permanent tombstones
-  exhaust deletion capacity without blocking downloads. Only deletion mode
-  accumulates permanent managed names and enforces the 20,000-distinct-name
-  cap. Queued admissions and serving-originated release/session mutations
+  exhaust a cluster's deletion capacity without blocking downloads. Only
+  deletion mode accumulates permanent managed names and enforces the
+  per-cluster 20,000-distinct-name cap. Queued admissions and serving-originated release/session mutations
   recheck the lease generation inside the durable revision transaction; lost
   owners cannot resume after replacement startup. See the
   [deletion contract](docs/guides/deletion.md#sql-single-serving-node-metadata-deletion).

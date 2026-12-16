@@ -9,6 +9,7 @@
 
 use std::net::IpAddr;
 
+use crate::config::ClusterId;
 use crate::error::TempestError;
 use crate::features::versioning::{BootChainPin, VersionGroup};
 use crate::server::BootSessionEntry;
@@ -30,6 +31,7 @@ impl PersistenceStore {
     /// Rejects offline reader recovery because SQL support is not compiled.
     pub async fn recover_abandoned_readers(
         _database_url: &str,
+        _cluster_id: &ClusterId,
         _all_servers_stopped: bool,
     ) -> Result<u64, TempestError> {
         Err(disabled())
@@ -87,8 +89,26 @@ impl PersistenceStore {
         Err(disabled())
     }
     /// Reject connection attempts in builds without SQL support.
-    pub async fn connect(_database_url: &str) -> Result<Self, TempestError> {
+    pub async fn connect(
+        _database_url: &str,
+        _cluster_id: &ClusterId,
+    ) -> Result<Self, TempestError> {
         Err(disabled())
+    }
+
+    /// Reject cluster creation in builds without SQL support.
+    pub async fn create_cluster(
+        _database_url: &str,
+        _cluster_id: &ClusterId,
+    ) -> Result<Self, TempestError> {
+        Err(disabled())
+    }
+
+    /// The default cluster; no SQL namespace exists without SQL persistence.
+    pub fn cluster_id(&self) -> &ClusterId {
+        static DEFAULT: std::sync::LazyLock<ClusterId> =
+            std::sync::LazyLock::new(ClusterId::default);
+        &DEFAULT
     }
 
     /// Rejects revision reads because no durable repository is compiled.

@@ -67,7 +67,8 @@ TEMPEST_TEST_POSTGRES_URL='postgres://USER:PASSWORD@HOST/DB' \
 Without a URL, database tests skip so ordinary runs stay fast. `make test-sql`
 and `make test-sql-all` set `TEMPEST_REQUIRE_TEST_DATABASE=1`, which turns a
 missing URL into a test failure; CI database jobs rely on this so they cannot
-pass without a database.
+pass without a database. CI additionally runs `make test-sql` against MariaDB
+10.6.
 
 Do not point tests at a production or shared database. The cross-node session
 regression and every SQL deletion-coordination test create a unique sibling

@@ -26,7 +26,10 @@ const MAX_PERSISTED_SNAPSHOT_JSON_BYTES: usize = 16 * 1024 * 1024;
 /// Bound values per row in one boot-session upsert.
 const SESSION_COLUMNS: usize = 16;
 
+mod cluster_scope;
 pub(crate) mod deletion_coordination;
+use crate::config::ClusterId;
+use cluster_scope::{CLUSTER, cluster_column_sql};
 pub use deletion_coordination::ReaderRegistration;
 
 #[derive(Clone)]
@@ -34,9 +37,16 @@ pub use deletion_coordination::ReaderRegistration;
 ///
 /// Clones share an eight-connection SQLx pool. Version mutations use per-profile
 /// revision compare-and-swap transactions to detect concurrent writers.
+///
+/// Every row belongs to one cluster. A store reads, locks and writes only the
+/// rows of the cluster it was connected with; several clusters can share one
+/// database without observing each other's control state.
 pub struct PersistenceStore {
     pool: TracedPool,
     dialect: DatabaseDialect,
+    cluster_id: ClusterId,
+    /// `cluster_id` as a quoted SQL literal; substituted for [`CLUSTER`].
+    cluster_literal: std::sync::Arc<str>,
     serving: std::sync::Arc<tokio::sync::OnceCell<deletion_coordination::ServingLease>>,
     reader_budget: std::sync::Arc<tokio::sync::Semaphore>,
 }
@@ -69,8 +79,10 @@ fn version_group_table_sql(dialect: DatabaseDialect) -> String {
         DatabaseDialect::Postgres => "TEXT",
         DatabaseDialect::MySql => "MEDIUMTEXT",
     };
+    let cluster = cluster_column_sql(dialect);
     format!(
         "CREATE TABLE IF NOT EXISTS tempest_version_groups (
+            cluster_id {cluster},
             boot_profile VARCHAR(64) NOT NULL,
             group_id VARCHAR(128) NOT NULL,
             version_id BIGINT NOT NULL,
@@ -82,7 +94,7 @@ fn version_group_table_sql(dialect: DatabaseDialect) -> String {
             inherits_from VARCHAR(64) NULL,
             active BOOLEAN NOT NULL,
             updated_at TEXT NOT NULL,
-            PRIMARY KEY (boot_profile, group_id)
+            PRIMARY KEY (cluster_id, boot_profile, group_id)
         )"
     )
 }
@@ -227,6 +239,8 @@ impl PersistenceStore {
         Self {
             pool: TracedPool::new(pool, "postgresql"),
             dialect: DatabaseDialect::Postgres,
+            cluster_literal: cluster_scope::cluster_literal(&ClusterId::default()),
+            cluster_id: ClusterId::default(),
             serving: Default::default(),
             reader_budget: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::config::COORDINATED_DELETION_READER_LIMIT,
@@ -239,18 +253,85 @@ impl PersistenceStore {
     /// URLs must use `postgres://`, `postgresql://`, or `mysql://`; credentials
     /// remain owned by SQLx and are not included in returned errors.
     ///
+    /// `cluster_id` selects the control-state namespace. Migration is shared by every
+    /// cluster in the database; this store then uses only the rows of
+    /// `cluster_id`. Apart from `default`, the cluster must already exist; see
+    /// [`Self::create_cluster`].
+    ///
     /// # Errors
     ///
-    /// Returns [`TempestError::Persistence`] for invalid schemes/URLs,
-    /// connection, migration, or retention failures.
-    pub async fn connect(database_url: &str) -> Result<Self, TempestError> {
-        let store = Self::connect_unmigrated(database_url).await?;
-        store.migrate().await?;
+    /// Returns [`TempestError::Config`] for a nonexistent cluster, and [`TempestError::Persistence`] for invalid schemes/URLs,
+    /// connection, schema version, migration, or retention failures.
+    pub async fn connect(database_url: &str, cluster_id: &ClusterId) -> Result<Self, TempestError> {
+        Self::open(database_url, cluster_id, false).await
+    }
+
+    /// Like [`Self::connect`], but first initializes `cluster_id` when this
+    /// database has none of its state. Idempotent for an existing cluster.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::connect`], except that a nonexistent cluster is created.
+    pub async fn create_cluster(
+        database_url: &str,
+        cluster_id: &ClusterId,
+    ) -> Result<Self, TempestError> {
+        Self::open(database_url, cluster_id, true).await
+    }
+
+    async fn open(
+        database_url: &str,
+        cluster_id: &ClusterId,
+        create: bool,
+    ) -> Result<Self, TempestError> {
+        let store = Self::connect_unmigrated(database_url, cluster_id).await?;
+        store.migrate(create).await?;
         store.enforce_version_group_retention().await?;
+        tracing::info!(
+            cluster_id = %store.cluster_id,
+            dialect = store.dialect.system_name(),
+            "SQL persistence connected"
+        );
         Ok(store)
     }
 
-    async fn connect_unmigrated(database_url: &str) -> Result<Self, TempestError> {
+    /// The control-state namespace this store reads and writes.
+    pub fn cluster_id(&self) -> &ClusterId {
+        &self.cluster_id
+    }
+
+    /// Renders `sql` for this store's cluster by replacing every [`CLUSTER`] token.
+    ///
+    /// A [`ClusterId`] holds only `[a-z0-9_-]`, so the literal needs no escaping,
+    /// and every statement keeps its own positional binds on both dialects.
+    /// A statement that skips this call still contains the token and fails to
+    /// parse instead of reaching another cluster's rows; one without the token
+    /// panics here, in release builds too, rather than run unscoped.
+    fn scoped(&self, sql: &str) -> String {
+        assert!(
+            sql.contains(CLUSTER),
+            "statement is not cluster-scoped: {sql}"
+        );
+        sql.replace(CLUSTER, &self.cluster_literal)
+    }
+
+    /// Selects the statement written for this store's dialect.
+    fn dialect_sql(&self, postgres: &'static str, mysql: &'static str) -> &'static str {
+        match self.dialect {
+            DatabaseDialect::Postgres => postgres,
+            DatabaseDialect::MySql => mysql,
+        }
+    }
+
+    /// Selects the dialect's statement and renders it for this store's cluster.
+    fn scoped_sql(&self, postgres: &'static str, mysql: &'static str) -> String {
+        self.scoped(self.dialect_sql(postgres, mysql))
+    }
+
+    async fn connect_unmigrated(
+        database_url: &str,
+        cluster_id: &ClusterId,
+    ) -> Result<Self, TempestError> {
         sqlx::any::install_default_drivers();
         let dialect = if database_url.starts_with("postgres://")
             || database_url.starts_with("postgresql://")
@@ -273,6 +354,8 @@ impl PersistenceStore {
         Ok(Self {
             pool: TracedPool::new(pool, dialect.system_name()),
             dialect,
+            cluster_id: cluster_id.clone(),
+            cluster_literal: cluster_scope::cluster_literal(cluster_id),
             serving: Default::default(),
             reader_budget: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 crate::config::COORDINATED_DELETION_READER_LIMIT,
@@ -281,74 +364,78 @@ impl PersistenceStore {
     }
 
     /// Returns dialect-specific SQL for deactivating a profile's groups.
-    fn deactivate_groups_sql(&self) -> &'static str {
-        match self.dialect {
+    fn deactivate_groups_sql(&self) -> String {
+        self.scoped(match self.dialect {
             DatabaseDialect::Postgres => {
-                "UPDATE tempest_version_groups SET active = FALSE, updated_at = $1 WHERE boot_profile = $2"
+                "UPDATE tempest_version_groups SET active = FALSE, updated_at = $1
+                 WHERE cluster_id = :cluster AND boot_profile = $2"
             }
             DatabaseDialect::MySql => {
-                "UPDATE tempest_version_groups SET active = FALSE, updated_at = ? WHERE boot_profile = ?"
+                "UPDATE tempest_version_groups SET active = FALSE, updated_at = ?
+                 WHERE cluster_id = :cluster AND boot_profile = ?"
             }
-        }
+        })
     }
 
     /// Returns dialect-specific SQL for activating one release group.
-    fn activate_group_sql(&self, match_digest: bool) -> &'static str {
-        match (self.dialect, match_digest) {
+    fn activate_group_sql(&self, match_digest: bool) -> String {
+        self.scoped(match (self.dialect, match_digest) {
             (DatabaseDialect::Postgres, false) => {
                 "UPDATE tempest_version_groups SET active = TRUE, updated_at = $1
-             WHERE boot_profile = $2 AND group_id = $3"
+             WHERE cluster_id = :cluster AND boot_profile = $2 AND group_id = $3"
             }
             (DatabaseDialect::MySql, false) => {
                 "UPDATE tempest_version_groups SET active = TRUE, updated_at = ?
-             WHERE boot_profile = ? AND group_id = ?"
+             WHERE cluster_id = :cluster AND boot_profile = ? AND group_id = ?"
             }
             (DatabaseDialect::Postgres, true) => {
                 "UPDATE tempest_version_groups SET active = TRUE, updated_at = $1
-                 WHERE boot_profile = $2 AND group_id = $3 AND manifest_digest = $4"
+                 WHERE cluster_id = :cluster AND boot_profile = $2 AND group_id = $3 AND manifest_digest = $4"
             }
             (DatabaseDialect::MySql, true) => {
                 "UPDATE tempest_version_groups SET active = TRUE, updated_at = ?
-                 WHERE boot_profile = ? AND group_id = ? AND manifest_digest = ?"
+                 WHERE cluster_id = :cluster AND boot_profile = ? AND group_id = ? AND manifest_digest = ?"
             }
-        }
+        })
     }
 
     /// Returns dialect-specific SQL for withdrawing the matching active group.
-    fn withdraw_group_sql(&self, match_digest: bool) -> &'static str {
-        match (self.dialect, match_digest) {
+    fn withdraw_group_sql(&self, match_digest: bool) -> String {
+        self.scoped(match (self.dialect, match_digest) {
             (DatabaseDialect::Postgres, false) => {
                 "UPDATE tempest_version_groups SET active = FALSE, updated_at = $1
-                 WHERE boot_profile = $2 AND group_id = $3 AND active = TRUE"
+                 WHERE cluster_id = :cluster AND boot_profile = $2 AND group_id = $3 AND active = TRUE"
             }
             (DatabaseDialect::MySql, false) => {
                 "UPDATE tempest_version_groups SET active = FALSE, updated_at = ?
-                 WHERE boot_profile = ? AND group_id = ? AND active = TRUE"
+                 WHERE cluster_id = :cluster AND boot_profile = ? AND group_id = ? AND active = TRUE"
             }
             (DatabaseDialect::Postgres, true) => {
                 "UPDATE tempest_version_groups SET active = FALSE, updated_at = $1
-                 WHERE boot_profile = $2 AND group_id = $3 AND manifest_digest = $4
+                 WHERE cluster_id = :cluster AND boot_profile = $2 AND group_id = $3 AND manifest_digest = $4
                    AND active = TRUE"
             }
             (DatabaseDialect::MySql, true) => {
                 "UPDATE tempest_version_groups SET active = FALSE, updated_at = ?
-                 WHERE boot_profile = ? AND group_id = ? AND manifest_digest = ?
+                 WHERE cluster_id = :cluster AND boot_profile = ? AND group_id = ? AND manifest_digest = ?
                    AND active = TRUE"
             }
-        }
+        })
     }
 
     /// Loads the profile mutation revision, returning zero before first mutation.
     pub async fn version_revision(&self, boot_profile: &str) -> Result<i64, TempestError> {
         let sql = match self.dialect {
             DatabaseDialect::Postgres => {
-                "SELECT revision FROM tempest_profile_revisions WHERE boot_profile = $1"
+                "SELECT revision FROM tempest_profile_revisions
+                 WHERE cluster_id = :cluster AND boot_profile = $1"
             }
             DatabaseDialect::MySql => {
-                "SELECT revision FROM tempest_profile_revisions WHERE boot_profile = ?"
+                "SELECT revision FROM tempest_profile_revisions
+                 WHERE cluster_id = :cluster AND boot_profile = ?"
             }
         };
-        sqlx::query_scalar(sql)
+        sqlx::query_scalar(&self.scoped(sql))
             .bind(boot_profile)
             .fetch_optional(&self.pool)
             .await
@@ -357,11 +444,25 @@ impl PersistenceStore {
     }
 
     /// Returns the revision shared by release and boot-session snapshots.
+    ///
+    /// Every refresh also checks the schema version, so a node whose database
+    /// was migrated by another binary stops refreshing and fails closed once
+    /// its snapshot exceeds `persistence.max_snapshot_age_secs`.
     pub async fn state_revision(&self) -> Result<i64, TempestError> {
-        sqlx::query_scalar("SELECT revision FROM tempest_state_revision WHERE singleton_id = 1")
-            .fetch_one(&self.pool)
-            .await
-            .map_err(|e| persistence_error("load state revision", e))
+        let row = sqlx::query(&self.scoped(
+            "SELECT r.revision, v.version FROM tempest_state_revision r
+             JOIN tempest_schema_version v ON v.id = 1
+             WHERE r.cluster_id = :cluster AND r.singleton_id = 1",
+        ))
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| persistence_error("load state revision", e))?;
+        cluster_scope::check_schema_version(
+            row.try_get("version")
+                .map_err(|e| persistence_error("read schema version", e))?,
+        )?;
+        row.try_get("revision")
+            .map_err(|e| persistence_error("read state revision", e))
     }
 
     /// Locks, validates serving admission, and advances the snapshot revision.
@@ -379,9 +480,10 @@ impl PersistenceStore {
         &self,
         tx: &mut TracedTransaction<'_>,
     ) -> Result<(), TempestError> {
-        let result = sqlx::query(
-            "UPDATE tempest_state_revision SET revision = revision + 1 WHERE singleton_id = 1",
-        )
+        let result = sqlx::query(&self.scoped(
+            "UPDATE tempest_state_revision SET revision = revision + 1
+             WHERE cluster_id = :cluster AND singleton_id = 1",
+        ))
         .execute(tx.executor())
         .await
         .map_err(|e| persistence_error("advance state revision", e))?;
@@ -399,6 +501,7 @@ impl PersistenceStore {
         tx: &mut TracedTransaction<'_>,
     ) -> Result<i64, TempestError> {
         let revision = self.lock_state_revision_unchecked(tx).await?;
+        self.require_current_schema(tx).await?;
         self.validate_serving_generation(tx).await?;
         Ok(revision)
     }
@@ -408,9 +511,10 @@ impl PersistenceStore {
         &self,
         tx: &mut TracedTransaction<'_>,
     ) -> Result<i64, TempestError> {
-        sqlx::query_scalar(
-            "SELECT revision FROM tempest_state_revision WHERE singleton_id = 1 FOR UPDATE",
-        )
+        sqlx::query_scalar(&self.scoped(
+            "SELECT revision FROM tempest_state_revision
+             WHERE cluster_id = :cluster AND singleton_id = 1 FOR UPDATE",
+        ))
         .fetch_one(tx.executor())
         .await
         .map_err(|e| persistence_error("lock state revision", e))
@@ -456,23 +560,24 @@ impl PersistenceStore {
         self.lock_state_revision(&mut tx).await?;
         let (insert_sql, claim_sql) = match self.dialect {
             DatabaseDialect::Postgres => (
-                "INSERT INTO tempest_profile_revisions (boot_profile, revision) VALUES ($1, 0)
-                 ON CONFLICT (boot_profile) DO NOTHING",
+                "INSERT INTO tempest_profile_revisions (cluster_id, boot_profile, revision)
+                 VALUES (:cluster, $1, 0) ON CONFLICT (cluster_id, boot_profile) DO NOTHING",
                 "UPDATE tempest_profile_revisions SET revision = revision + 1
-                 WHERE boot_profile = $1 AND revision = $2",
+                 WHERE cluster_id = :cluster AND boot_profile = $1 AND revision = $2",
             ),
             DatabaseDialect::MySql => (
-                "INSERT IGNORE INTO tempest_profile_revisions (boot_profile, revision) VALUES (?, 0)",
+                "INSERT IGNORE INTO tempest_profile_revisions (cluster_id, boot_profile, revision)
+                 VALUES (:cluster, ?, 0)",
                 "UPDATE tempest_profile_revisions SET revision = revision + 1
-                 WHERE boot_profile = ? AND revision = ?",
+                 WHERE cluster_id = :cluster AND boot_profile = ? AND revision = ?",
             ),
         };
-        sqlx::query(insert_sql)
+        sqlx::query(&self.scoped(insert_sql))
             .bind(boot_profile)
             .execute(tx.executor())
             .await
             .map_err(|e| persistence_error("initialize version revision", e))?;
-        let claimed = sqlx::query(claim_sql)
+        let claimed = sqlx::query(&self.scoped(claim_sql))
             .bind(boot_profile)
             .bind(expected_revision)
             .execute(tx.executor())
@@ -501,7 +606,7 @@ impl PersistenceStore {
         tx: &mut TracedTransaction<'_>,
         boot_profile: &str,
     ) -> Result<(), TempestError> {
-        sqlx::query(self.deactivate_groups_sql())
+        sqlx::query(&self.deactivate_groups_sql())
             .bind(crate::timestamp::to_rfc3339(jiff::Timestamp::now()))
             .bind(boot_profile)
             .execute(tx.executor())
@@ -521,21 +626,23 @@ impl PersistenceStore {
                 "SELECT CAST(COUNT(*) AS BIGINT) AS group_count,
                         CAST(COALESCE(SUM(OCTET_LENGTH(manifest_json) + OCTET_LENGTH(files_json)), 0) AS BIGINT) AS json_bytes,
                         CAST(COALESCE(SUM(CASE WHEN OCTET_LENGTH(manifest_json) > $1 OR OCTET_LENGTH(files_json) > $1 THEN 1 ELSE 0 END), 0) AS BIGINT) AS oversized_count
-                 FROM tempest_version_groups",
+                 FROM tempest_version_groups WHERE cluster_id = :cluster",
                 "SELECT g.boot_profile, g.group_id FROM tempest_version_groups g
-                 WHERE g.active = FALSE
-                                     AND NOT EXISTS (SELECT 1 FROM tempest_group_readers r WHERE r.boot_profile = g.boot_profile AND r.group_id = g.group_id)
-                                     AND NOT EXISTS (SELECT 1 FROM tempest_group_deletion_reservations d WHERE d.boot_profile = g.boot_profile AND d.group_id = g.group_id)
+                 WHERE g.cluster_id = :cluster AND g.active = FALSE
+                   AND NOT EXISTS (SELECT 1 FROM tempest_group_readers r WHERE r.cluster_id = g.cluster_id AND r.boot_profile = g.boot_profile AND r.group_id = g.group_id)
+                   AND NOT EXISTS (SELECT 1 FROM tempest_group_deletion_reservations d WHERE d.cluster_id = g.cluster_id AND d.boot_profile = g.boot_profile AND d.group_id = g.group_id)
                    AND ($2 = FALSE OR OCTET_LENGTH(g.manifest_json) > $3 OR OCTET_LENGTH(g.files_json) > $3)
                    AND NOT EXISTS (
                        SELECT 1 FROM tempest_boot_sessions s
-                       WHERE s.expires_at > $1 AND s.boot_profile = g.boot_profile
+                       WHERE s.cluster_id = g.cluster_id AND s.expires_at > $1
+                         AND s.boot_profile = g.boot_profile
                          AND s.pinned_group_id = g.group_id
                          AND s.pinned_version_id = g.version_id
                          AND s.pinned_manifest_digest = g.manifest_digest)
                    AND NOT EXISTS (
                        SELECT 1 FROM tempest_boot_sessions s
-                       WHERE s.expires_at > $1 AND s.base_boot_profile = g.boot_profile
+                       WHERE s.cluster_id = g.cluster_id AND s.expires_at > $1
+                         AND s.base_boot_profile = g.boot_profile
                          AND s.base_group_id = g.group_id
                          AND s.base_version_id = g.version_id
                          AND s.base_manifest_digest = g.manifest_digest)
@@ -545,32 +652,35 @@ impl PersistenceStore {
                 "SELECT CAST(COUNT(*) AS SIGNED) AS group_count,
                         CAST(COALESCE(SUM(OCTET_LENGTH(manifest_json) + OCTET_LENGTH(files_json)), 0) AS SIGNED) AS json_bytes,
                         CAST(COALESCE(SUM(CASE WHEN OCTET_LENGTH(manifest_json) > ? OR OCTET_LENGTH(files_json) > ? THEN 1 ELSE 0 END), 0) AS SIGNED) AS oversized_count
-                 FROM tempest_version_groups",
+                 FROM tempest_version_groups WHERE cluster_id = :cluster",
                 "SELECT g.boot_profile, g.group_id FROM tempest_version_groups g
-                 WHERE g.active = FALSE
-                                     AND NOT EXISTS (SELECT 1 FROM tempest_group_readers r WHERE r.boot_profile = g.boot_profile AND r.group_id = g.group_id)
-                                     AND NOT EXISTS (SELECT 1 FROM tempest_group_deletion_reservations d WHERE d.boot_profile = g.boot_profile AND d.group_id = g.group_id)
+                 WHERE g.cluster_id = :cluster AND g.active = FALSE
+                   AND NOT EXISTS (SELECT 1 FROM tempest_group_readers r WHERE r.cluster_id = g.cluster_id AND r.boot_profile = g.boot_profile AND r.group_id = g.group_id)
+                   AND NOT EXISTS (SELECT 1 FROM tempest_group_deletion_reservations d WHERE d.cluster_id = g.cluster_id AND d.boot_profile = g.boot_profile AND d.group_id = g.group_id)
                    AND (? = 0 OR OCTET_LENGTH(g.manifest_json) > ? OR OCTET_LENGTH(g.files_json) > ?)
                    AND NOT EXISTS (
                        SELECT 1 FROM tempest_boot_sessions s
-                       WHERE s.expires_at > ? AND s.boot_profile = g.boot_profile
+                       WHERE s.cluster_id = g.cluster_id AND s.expires_at > ?
+                         AND s.boot_profile = g.boot_profile
                          AND s.pinned_group_id = g.group_id
                          AND s.pinned_version_id = g.version_id
                          AND s.pinned_manifest_digest = g.manifest_digest)
                    AND NOT EXISTS (
                        SELECT 1 FROM tempest_boot_sessions s
-                       WHERE s.expires_at > ? AND s.base_boot_profile = g.boot_profile
+                       WHERE s.cluster_id = g.cluster_id AND s.expires_at > ?
+                         AND s.base_boot_profile = g.boot_profile
                          AND s.base_group_id = g.group_id
                          AND s.base_version_id = g.version_id
                          AND s.base_manifest_digest = g.manifest_digest)
                  ORDER BY g.created_at ASC, g.boot_profile ASC, g.group_id ASC LIMIT 1",
             ),
         };
+        let (summary_sql, candidate_sql) = (self.scoped(summary_sql), self.scoped(candidate_sql));
         let json_limit = i64::try_from(MAX_PERSISTED_JSON_BYTES)
             .map_err(|_| TempestError::Persistence("JSON byte limit is invalid".into()))?;
         let mut pruned = false;
         loop {
-            let mut summary = sqlx::query(summary_sql).bind(json_limit);
+            let mut summary = sqlx::query(&summary_sql).bind(json_limit);
             if self.dialect == DatabaseDialect::MySql {
                 summary = summary.bind(json_limit);
             }
@@ -603,11 +713,11 @@ impl PersistenceStore {
             let now = crate::timestamp::to_rfc3339(jiff::Timestamp::now());
             let require_oversized = oversized_count != 0;
             let candidate = match self.dialect {
-                DatabaseDialect::Postgres => sqlx::query(candidate_sql)
+                DatabaseDialect::Postgres => sqlx::query(&candidate_sql)
                     .bind(&now)
                     .bind(require_oversized)
                     .bind(json_limit),
-                DatabaseDialect::MySql => sqlx::query(candidate_sql)
+                DatabaseDialect::MySql => sqlx::query(&candidate_sql)
                     .bind(i32::from(require_oversized))
                     .bind(json_limit)
                     .bind(json_limit)
@@ -631,13 +741,15 @@ impl PersistenceStore {
                 .map_err(|e| persistence_error("read pruned group id", e))?;
             let delete_sql = match self.dialect {
                 DatabaseDialect::Postgres => {
-                    "DELETE FROM tempest_version_groups WHERE boot_profile = $1 AND group_id = $2 AND active = FALSE"
+                    "DELETE FROM tempest_version_groups
+                     WHERE cluster_id = :cluster AND boot_profile = $1 AND group_id = $2 AND active = FALSE"
                 }
                 DatabaseDialect::MySql => {
-                    "DELETE FROM tempest_version_groups WHERE boot_profile = ? AND group_id = ? AND active = FALSE"
+                    "DELETE FROM tempest_version_groups
+                     WHERE cluster_id = :cluster AND boot_profile = ? AND group_id = ? AND active = FALSE"
                 }
             };
-            let removed = sqlx::query(delete_sql)
+            let removed = sqlx::query(&self.scoped(delete_sql))
                 .bind(profile)
                 .bind(group_id)
                 .execute(tx.executor())
@@ -670,7 +782,7 @@ impl PersistenceStore {
     }
 
     /// Serializes schema migration with a database-scoped advisory lock.
-    async fn migrate(&self) -> Result<(), TempestError> {
+    async fn migrate(&self, create: bool) -> Result<(), TempestError> {
         let mut lock_connection = self
             .pool
             .acquire()
@@ -699,7 +811,7 @@ impl PersistenceStore {
             }
         }
 
-        let migration_result = self.migrate_locked().await;
+        let migration_result = self.migrate_locked(create).await;
         let unlock_result = match self.dialect {
             DatabaseDialect::Postgres => sqlx::query(
                 "SELECT pg_advisory_unlock(hashtext('tempest_schema_migration')::bigint)",
@@ -721,8 +833,16 @@ impl PersistenceStore {
         unlock_result
     }
 
-    /// Creates or upgrades schema objects while the migration lock is held.
-    async fn migrate_locked(&self) -> Result<(), TempestError> {
+    /// Creates or upgrades schema objects while the migration lock is held,
+    /// then initializes this store's cluster if it exists, is `default`, or
+    /// `create` is set.
+    async fn migrate_locked(&self, create: bool) -> Result<(), TempestError> {
+        // Before any DDL: the cluster-scope upgrade is one-way.
+        self.require_check_capable_server().await?;
+        let schema_current = self.refuse_newer_schema().await?;
+        if create && !schema_current {
+            self.refuse_creation_before_upgrade().await?;
+        }
         sqlx::query(&version_group_table_sql(self.dialect))
             .execute(&self.pool)
             .await
@@ -742,9 +862,11 @@ impl PersistenceStore {
             .map_err(|e| persistence_error("widen version group JSON columns", e))?;
         }
 
-        sqlx::query(
+        let cluster = cluster_column_sql(self.dialect);
+        sqlx::query(&format!(
             "CREATE TABLE IF NOT EXISTS tempest_boot_sessions (
-                client_ip VARCHAR(64) NOT NULL PRIMARY KEY,
+                cluster_id {cluster},
+                client_ip VARCHAR(64) NOT NULL,
                 boot_profile VARCHAR(64) NOT NULL,
                 client_mac VARCHAR(32) NULL,
                 serial VARCHAR(128) NULL,
@@ -759,48 +881,68 @@ impl PersistenceStore {
                 base_manifest_digest VARCHAR(128) NULL,
                 artifact_token_hash VARCHAR(64) NULL,
                 expires_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )",
-        )
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (cluster_id, client_ip)
+            )"
+        ))
         .execute(&self.pool)
         .await
         .map_err(|e| persistence_error("migrate tempest_boot_sessions", e))?;
 
-        sqlx::query(
+        sqlx::query(&format!(
             "CREATE TABLE IF NOT EXISTS tempest_profile_revisions (
-                boot_profile VARCHAR(64) NOT NULL PRIMARY KEY,
-                revision BIGINT NOT NULL
-            )",
-        )
+                cluster_id {cluster},
+                boot_profile VARCHAR(64) NOT NULL,
+                revision BIGINT NOT NULL,
+                PRIMARY KEY (cluster_id, boot_profile)
+            )"
+        ))
         .execute(&self.pool)
         .await
         .map_err(|e| persistence_error("migrate tempest_profile_revisions", e))?;
 
-        sqlx::query(
+        sqlx::query(&format!(
             "CREATE TABLE IF NOT EXISTS tempest_state_revision (
-                singleton_id INTEGER NOT NULL PRIMARY KEY,
-                revision BIGINT NOT NULL
-            )",
-        )
+                cluster_id {cluster},
+                singleton_id INTEGER NOT NULL,
+                revision BIGINT NOT NULL,
+                PRIMARY KEY (cluster_id, singleton_id)
+            )"
+        ))
         .execute(&self.pool)
         .await
         .map_err(|e| persistence_error("migrate tempest_state_revision", e))?;
+
+        self.ensure_columns().await?;
+        self.migrate_deletion_coordination_schema().await?;
+        // Keys, indexes and serving protocol values are shared by every cluster.
+        // The version is recorded only after every step, so a current version
+        // proves the catalog needs no inspection.
+        if !schema_current {
+            self.migrate_cluster_scope().await?;
+            self.record_schema_version().await?;
+        }
+        // Every start: the actual constraint, not the server version, decides.
+        self.require_enforced_cluster_check().await?;
+
+        // From here on, only this process's cluster rows are created or read.
+        self.require_cluster(create || self.default_cluster_may_start().await?)
+            .await?;
         let initialize_revision = match self.dialect {
             DatabaseDialect::Postgres => {
-                "INSERT INTO tempest_state_revision (singleton_id, revision) VALUES (1, 0)
-                 ON CONFLICT (singleton_id) DO NOTHING"
+                "INSERT INTO tempest_state_revision (cluster_id, singleton_id, revision)
+                 VALUES (:cluster, 1, 0) ON CONFLICT (cluster_id, singleton_id) DO NOTHING"
             }
             DatabaseDialect::MySql => {
-                "INSERT IGNORE INTO tempest_state_revision (singleton_id, revision) VALUES (1, 0)"
+                "INSERT IGNORE INTO tempest_state_revision (cluster_id, singleton_id, revision)
+                 VALUES (:cluster, 1, 0)"
             }
         };
-        sqlx::query(initialize_revision)
+        sqlx::query(&self.scoped(initialize_revision))
             .execute(&self.pool)
             .await
             .map_err(|e| persistence_error("initialize tempest_state_revision", e))?;
-
-        self.ensure_columns().await?;
-        self.migrate_deletion_coordination().await?;
+        self.initialize_deletion_coordination().await?;
 
         Ok(())
     }
@@ -884,22 +1026,33 @@ impl PersistenceStore {
 
     /// Checks schema metadata for one column.
     async fn column_exists(&self, table: &str, column: &str) -> Result<bool, TempestError> {
-        let sql = match self.dialect {
-            DatabaseDialect::Postgres => {
-                "SELECT COUNT(*) AS count FROM information_schema.columns
-                 WHERE table_schema = current_schema()
-                   AND table_name = $1
-                   AND column_name = $2"
-            }
-            DatabaseDialect::MySql => {
-                "SELECT COUNT(*) AS count FROM information_schema.columns
-                 WHERE table_schema = DATABASE()
-                   AND table_name = ?
-                   AND column_name = ?"
-            }
-        };
+        self.column_matches(table, column, "").await
+    }
 
-        let row = sqlx::query(sql)
+    /// Checks whether one column exists and declares a default value.
+    async fn column_has_default(&self, table: &str, column: &str) -> Result<bool, TempestError> {
+        self.column_matches(table, column, " AND column_default IS NOT NULL")
+            .await
+    }
+
+    async fn column_matches(
+        &self,
+        table: &str,
+        column: &str,
+        predicate: &str,
+    ) -> Result<bool, TempestError> {
+        let schema = match self.dialect {
+            DatabaseDialect::Postgres => {
+                "current_schema() AND table_name = $1 AND column_name = $2"
+            }
+            DatabaseDialect::MySql => "DATABASE() AND table_name = ? AND column_name = ?",
+        };
+        let sql = format!(
+            "SELECT COUNT(*) AS count FROM information_schema.columns
+             WHERE table_schema = {schema}{predicate}"
+        );
+
+        let row = sqlx::query(&sql)
             .bind(table)
             .bind(column)
             .fetch_one(&self.pool)
@@ -956,21 +1109,21 @@ impl PersistenceStore {
         let insert_sql = match self.dialect {
             DatabaseDialect::Postgres => {
                 "INSERT INTO tempest_version_groups
-                (boot_profile, group_id, version_id, created_at, manifest_digest,
+                (cluster_id, boot_profile, group_id, version_id, created_at, manifest_digest,
                  manifest_signature, manifest_json, files_json, active, updated_at,
                  inherits_from)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, TRUE, $9, $10)"
+             VALUES (:cluster, $1, $2, $3, $4, $5, $6, $7, $8, TRUE, $9, $10)"
             }
             DatabaseDialect::MySql => {
                 "INSERT INTO tempest_version_groups
-                (boot_profile, group_id, version_id, created_at, manifest_digest,
+                (cluster_id, boot_profile, group_id, version_id, created_at, manifest_digest,
                  manifest_signature, manifest_json, files_json, active, updated_at,
                  inherits_from)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, TRUE, ?, ?)"
+             VALUES (:cluster, ?, ?, ?, ?, ?, ?, ?, ?, TRUE, ?, ?)"
             }
         };
 
-        sqlx::query(insert_sql)
+        sqlx::query(&self.scoped(insert_sql))
             .bind(&group.boot_profile)
             .bind(&group.group_id)
             .bind(group.version_id as i64)
@@ -1030,11 +1183,11 @@ impl PersistenceStore {
         self.reject_reserved_group(&mut tx, boot_profile, group_id)
             .await?;
         if let Some(active_group) = expected_active_group {
-            let mut query =
-                sqlx::query(self.withdraw_group_sql(expected_active_manifest_digest.is_some()))
-                    .bind(crate::timestamp::to_rfc3339(jiff::Timestamp::now()))
-                    .bind(boot_profile)
-                    .bind(active_group);
+            let sql = self.withdraw_group_sql(expected_active_manifest_digest.is_some());
+            let mut query = sqlx::query(&sql)
+                .bind(crate::timestamp::to_rfc3339(jiff::Timestamp::now()))
+                .bind(boot_profile)
+                .bind(active_group);
             if let Some(digest) = expected_active_manifest_digest {
                 query = query.bind(digest);
             }
@@ -1051,7 +1204,8 @@ impl PersistenceStore {
 
         self.deactivate_groups_in_tx(&mut tx, boot_profile).await?;
 
-        let mut query = sqlx::query(self.activate_group_sql(manifest_digest.is_some()))
+        let sql = self.activate_group_sql(manifest_digest.is_some());
+        let mut query = sqlx::query(&sql)
             .bind(crate::timestamp::to_rfc3339(jiff::Timestamp::now()))
             .bind(boot_profile)
             .bind(group_id);
@@ -1095,16 +1249,18 @@ impl PersistenceStore {
         let base_session_sql = match self.dialect {
             DatabaseDialect::Postgres => {
                 "SELECT client_ip FROM tempest_boot_sessions
-                 WHERE base_boot_profile = $1 AND base_group_id = $2 AND expires_at > $3
+                 WHERE cluster_id = :cluster AND base_boot_profile = $1 AND base_group_id = $2
+                   AND expires_at > $3
                  LIMIT 1 FOR UPDATE"
             }
             DatabaseDialect::MySql => {
                 "SELECT client_ip FROM tempest_boot_sessions
-                 WHERE base_boot_profile = ? AND base_group_id = ? AND expires_at > ?
+                 WHERE cluster_id = :cluster AND base_boot_profile = ? AND base_group_id = ?
+                   AND expires_at > ?
                  LIMIT 1 FOR UPDATE"
             }
         };
-        if sqlx::query(base_session_sql)
+        if sqlx::query(&self.scoped(base_session_sql))
             .bind(boot_profile)
             .bind(group_id)
             .bind(crate::timestamp::to_rfc3339(jiff::Timestamp::now()))
@@ -1117,7 +1273,8 @@ impl PersistenceStore {
                 "active release of profile {boot_profile} is pinned as an inheritance base by a live session"
             )));
         }
-        let mut query = sqlx::query(self.withdraw_group_sql(manifest_digest.is_some()))
+        let sql = self.withdraw_group_sql(manifest_digest.is_some());
+        let mut query = sqlx::query(&sql)
             .bind(crate::timestamp::to_rfc3339(jiff::Timestamp::now()))
             .bind(boot_profile)
             .bind(group_id);
@@ -1189,28 +1346,32 @@ impl PersistenceStore {
         let (sql, value, max_rows) = match (self.dialect, filter) {
             (DatabaseDialect::Postgres, ActiveReleaseFilter::Profile(profile)) => (
                 "SELECT boot_profile, LEFT(manifest_json, $1) AS manifest_json
-                 FROM tempest_version_groups WHERE active = TRUE AND boot_profile = $2
+                 FROM tempest_version_groups
+                 WHERE cluster_id = :cluster AND active = TRUE AND boot_profile = $2
                  ORDER BY boot_profile LIMIT $3 FOR UPDATE",
                 profile,
                 1,
             ),
             (DatabaseDialect::MySql, ActiveReleaseFilter::Profile(profile)) => (
                 "SELECT boot_profile, LEFT(manifest_json, ?) AS manifest_json
-                 FROM tempest_version_groups WHERE active = TRUE AND boot_profile = ?
+                 FROM tempest_version_groups
+                 WHERE cluster_id = :cluster AND active = TRUE AND boot_profile = ?
                  ORDER BY boot_profile LIMIT ? FOR UPDATE",
                 profile,
                 1,
             ),
             (DatabaseDialect::Postgres, ActiveReleaseFilter::InheritsFrom(base)) => (
                 "SELECT boot_profile, LEFT(manifest_json, $1) AS manifest_json
-                 FROM tempest_version_groups WHERE active = TRUE AND inherits_from = $2
+                 FROM tempest_version_groups
+                 WHERE cluster_id = :cluster AND active = TRUE AND inherits_from = $2
                  ORDER BY boot_profile LIMIT $3 FOR UPDATE",
                 base,
                 MAX_PERSISTED_GROUPS,
             ),
             (DatabaseDialect::MySql, ActiveReleaseFilter::InheritsFrom(base)) => (
                 "SELECT boot_profile, LEFT(manifest_json, ?) AS manifest_json
-                 FROM tempest_version_groups WHERE active = TRUE AND inherits_from = ?
+                 FROM tempest_version_groups
+                 WHERE cluster_id = :cluster AND active = TRUE AND inherits_from = ?
                  ORDER BY boot_profile LIMIT ? FOR UPDATE",
                 base,
                 MAX_PERSISTED_GROUPS,
@@ -1220,7 +1381,7 @@ impl PersistenceStore {
             .map_err(|_| TempestError::Persistence("JSON byte limit is invalid".into()))?;
         let fetch_limit = i64::try_from(max_rows + 1)
             .map_err(|_| TempestError::Persistence("group limit is invalid".into()))?;
-        let rows = sqlx::query(sql)
+        let rows = sqlx::query(&self.scoped(sql))
             .bind(json_fetch_bytes)
             .bind(value)
             .bind(fetch_limit)
@@ -1282,7 +1443,7 @@ impl PersistenceStore {
                         LEFT(manifest_json, $1) AS manifest_json,
                         LEFT(files_json, $1) AS files_json, inherits_from,
                         CASE WHEN active THEN CAST(1 AS BIGINT) ELSE CAST(0 AS BIGINT) END AS active
-                 FROM tempest_version_groups
+                 FROM tempest_version_groups WHERE cluster_id = :cluster
                  ORDER BY active DESC, updated_at DESC LIMIT $2"
             }
             DatabaseDialect::MySql => {
@@ -1290,7 +1451,7 @@ impl PersistenceStore {
                         LEFT(manifest_json, ?) AS manifest_json,
                         LEFT(files_json, ?) AS files_json, inherits_from,
                         CAST(active AS SIGNED) AS active
-                 FROM tempest_version_groups
+                 FROM tempest_version_groups WHERE cluster_id = :cluster
                  ORDER BY active DESC, updated_at DESC LIMIT ?"
             }
         };
@@ -1298,7 +1459,8 @@ impl PersistenceStore {
             .map_err(|_| TempestError::Persistence("JSON byte limit is invalid".into()))?;
         let group_fetch_limit = i64::try_from(MAX_PERSISTED_GROUPS + 1)
             .map_err(|_| TempestError::Persistence("group limit is invalid".into()))?;
-        let mut query = sqlx::query(sql).bind(json_fetch_bytes);
+        let sql = self.scoped(sql);
+        let mut query = sqlx::query(&sql).bind(json_fetch_bytes);
         if self.dialect == DatabaseDialect::MySql {
             query = query.bind(json_fetch_bytes);
         }
@@ -1467,12 +1629,12 @@ impl PersistenceStore {
         let template = match self.dialect {
             DatabaseDialect::Postgres => {
                 "INSERT INTO tempest_boot_sessions
-                (client_ip, boot_profile, client_mac, serial, trace_id, boot_epoch,
+                (cluster_id, client_ip, boot_profile, client_mac, serial, trace_id, boot_epoch,
                  pinned_group_id, pinned_version_id, pinned_manifest_digest, artifact_token_hash,
                  expires_at, updated_at, base_boot_profile, base_group_id, base_version_id,
                  base_manifest_digest)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
-             ON CONFLICT (client_ip) DO UPDATE SET
+                 VALUES (:cluster, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+             ON CONFLICT (cluster_id, client_ip) DO UPDATE SET
                 boot_profile = excluded.boot_profile,
                 client_mac = excluded.client_mac,
                 serial = excluded.serial,
@@ -1491,11 +1653,11 @@ impl PersistenceStore {
             }
             DatabaseDialect::MySql => {
                 "INSERT INTO tempest_boot_sessions
-                (client_ip, boot_profile, client_mac, serial, trace_id, boot_epoch,
+                (cluster_id, client_ip, boot_profile, client_mac, serial, trace_id, boot_epoch,
                  pinned_group_id, pinned_version_id, pinned_manifest_digest, artifact_token_hash,
                  expires_at, updated_at, base_boot_profile, base_group_id, base_version_id,
                  base_manifest_digest)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             VALUES (:cluster, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON DUPLICATE KEY UPDATE
                 boot_profile = VALUES(boot_profile),
                 client_mac = VALUES(client_mac),
@@ -1523,18 +1685,19 @@ impl PersistenceStore {
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
-                format!("({columns})")
+                format!("({CLUSTER}, {columns})")
             })
             .collect::<Vec<_>>()
             .join(", ");
         let first_row = match self.dialect {
             DatabaseDialect::Postgres => {
-                "($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)"
+                "(:cluster, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)"
             }
-            DatabaseDialect::MySql => "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            DatabaseDialect::MySql => "(:cluster, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         };
-        // Only generated placeholders are interpolated; every value remains bound.
-        let upsert_sql = template.replacen(first_row, &values, 1);
+        // Only generated placeholders and the cluster are interpolated; every
+        // other value remains bound.
+        let upsert_sql = self.scoped(&template.replacen(first_row, &values, 1));
         let pinned_groups: Vec<_> = entries
             .iter()
             .flat_map(|(_, entry)| {
@@ -1632,22 +1795,23 @@ impl PersistenceStore {
                 "SELECT boot_profile, boot_epoch, artifact_token_hash, pinned_group_id,
                  pinned_version_id, pinned_manifest_digest, base_boot_profile, base_group_id,
                  base_version_id, base_manifest_digest FROM tempest_boot_sessions
-                 WHERE client_ip = $1 AND expires_at > $2 FOR UPDATE",
+                 WHERE cluster_id = :cluster AND client_ip = $1 AND expires_at > $2 FOR UPDATE",
                 "SELECT group_id, version_id, manifest_digest FROM tempest_version_groups
-                 WHERE boot_profile = $1 AND active = TRUE FOR UPDATE",
+                 WHERE cluster_id = :cluster AND boot_profile = $1 AND active = TRUE FOR UPDATE",
             ),
             DatabaseDialect::MySql => (
                 "SELECT boot_profile, boot_epoch, artifact_token_hash, pinned_group_id,
                  pinned_version_id, pinned_manifest_digest, base_boot_profile, base_group_id,
                  base_version_id, base_manifest_digest FROM tempest_boot_sessions
-                 WHERE client_ip = ? AND expires_at > ? FOR UPDATE",
+                 WHERE cluster_id = :cluster AND client_ip = ? AND expires_at > ? FOR UPDATE",
                 "SELECT group_id, version_id, manifest_digest FROM tempest_version_groups
-                 WHERE boot_profile = ? AND active = TRUE FOR UPDATE",
+                 WHERE cluster_id = :cluster AND boot_profile = ? AND active = TRUE FOR UPDATE",
             ),
         };
+        let (session_sql, release_sql) = (self.scoped(session_sql), self.scoped(release_sql));
         let now = crate::timestamp::to_rfc3339(jiff::Timestamp::now());
         for ((ip, entry), (_, previous)) in entries.iter().zip(expected) {
-            let current = sqlx::query(session_sql)
+            let current = sqlx::query(&session_sql)
                 .bind(ip.to_string())
                 .bind(&now)
                 .fetch_optional(tx.executor())
@@ -1719,7 +1883,7 @@ impl PersistenceStore {
             if retains_pin {
                 continue;
             }
-            let active = sqlx::query(release_sql)
+            let active = sqlx::query(&release_sql)
                 .bind(&entry.boot_profile)
                 .fetch_optional(tx.executor())
                 .await
@@ -1748,7 +1912,7 @@ impl PersistenceStore {
                 ));
             }
             if let Some(base_pin) = &entry.pinned_base_chain {
-                if !self.release_is_active(tx, release_sql, base_pin).await? {
+                if !self.release_is_active(tx, &release_sql, base_pin).await? {
                     return Err(TempestError::Conflict(
                         "durable active release changed".into(),
                     ));
@@ -1818,25 +1982,27 @@ impl PersistenceStore {
         let (release_sql, sql) = match self.dialect {
             DatabaseDialect::Postgres => (
                 "SELECT group_id FROM tempest_version_groups
-                 WHERE boot_profile = $1 AND group_id = $2 AND version_id = $3
-                   AND manifest_digest = $4 AND active = TRUE FOR UPDATE",
+                 WHERE cluster_id = :cluster AND boot_profile = $1 AND group_id = $2
+                   AND version_id = $3 AND manifest_digest = $4 AND active = TRUE FOR UPDATE",
                 "UPDATE tempest_boot_sessions SET pinned_group_id = $1,
                  pinned_version_id = $2, pinned_manifest_digest = $3, updated_at = $4,
                  base_boot_profile = $8, base_group_id = $9, base_version_id = $10,
                  base_manifest_digest = $11
-                 WHERE client_ip = $5 AND boot_profile = $6 AND boot_epoch = $7
+                 WHERE cluster_id = :cluster AND client_ip = $5 AND boot_profile = $6
+                   AND boot_epoch = $7
                    AND pinned_group_id IS NULL AND pinned_version_id IS NULL
                    AND pinned_manifest_digest IS NULL AND expires_at > $4",
             ),
             DatabaseDialect::MySql => (
                 "SELECT group_id FROM tempest_version_groups
-                 WHERE boot_profile = ? AND group_id = ? AND version_id = ?
-                   AND manifest_digest = ? AND active = TRUE FOR UPDATE",
+                 WHERE cluster_id = :cluster AND boot_profile = ? AND group_id = ?
+                   AND version_id = ? AND manifest_digest = ? AND active = TRUE FOR UPDATE",
                 "UPDATE tempest_boot_sessions SET pinned_group_id = ?,
                  pinned_version_id = ?, pinned_manifest_digest = ?, updated_at = ?,
                  base_boot_profile = ?, base_group_id = ?, base_version_id = ?,
                  base_manifest_digest = ?
-                 WHERE client_ip = ? AND boot_profile = ? AND boot_epoch = ?
+                 WHERE cluster_id = :cluster AND client_ip = ? AND boot_profile = ?
+                   AND boot_epoch = ?
                    AND pinned_group_id IS NULL AND pinned_version_id IS NULL
                    AND pinned_manifest_digest IS NULL AND expires_at > ?",
             ),
@@ -1850,6 +2016,7 @@ impl PersistenceStore {
         };
         let version = version_of(pin)?;
         let base_version = base_pin.map(version_of).transpose()?;
+        let (release_sql, sql) = (self.scoped(release_sql), self.scoped(sql));
         let mut tx = self
             .pool
             .begin()
@@ -1861,7 +2028,7 @@ impl PersistenceStore {
                 .await?;
             // A locking/current read also avoids an older MySQL repeatable-read
             // snapshot authorizing a stale selection after waiting for a writer.
-            if sqlx::query(release_sql)
+            if sqlx::query(&release_sql)
                 .bind(&pin.boot_profile)
                 .bind(&pin.group_id)
                 .bind(version)
@@ -1879,7 +2046,7 @@ impl PersistenceStore {
         let base_profile = base_pin.map(|pin| pin.boot_profile.as_str());
         let base_group = base_pin.map(|pin| pin.group_id.as_str());
         let base_digest = base_pin.map(|pin| pin.manifest_digest.as_str());
-        let query = sqlx::query(sql)
+        let query = sqlx::query(&sql)
             .bind(&pin.group_id)
             .bind(version)
             .bind(&pin.manifest_digest)
@@ -1920,8 +2087,12 @@ impl PersistenceStore {
     /// Deletes the boot session keyed by source IP; absence is not an error.
     pub async fn delete_boot_session(&self, client_ip: IpAddr) -> Result<(), TempestError> {
         let sql = match self.dialect {
-            DatabaseDialect::Postgres => "DELETE FROM tempest_boot_sessions WHERE client_ip = $1",
-            DatabaseDialect::MySql => "DELETE FROM tempest_boot_sessions WHERE client_ip = ?",
+            DatabaseDialect::Postgres => {
+                "DELETE FROM tempest_boot_sessions WHERE cluster_id = :cluster AND client_ip = $1"
+            }
+            DatabaseDialect::MySql => {
+                "DELETE FROM tempest_boot_sessions WHERE cluster_id = :cluster AND client_ip = ?"
+            }
         };
         let mut tx = self
             .pool
@@ -1929,7 +2100,7 @@ impl PersistenceStore {
             .await
             .map_err(|e| persistence_error("begin boot session deletion", e))?;
         self.lock_state_revision(&mut tx).await?;
-        let removed = sqlx::query(sql)
+        let removed = sqlx::query(&self.scoped(sql))
             .bind(client_ip.to_string())
             .execute(tx.executor())
             .await
@@ -1953,12 +2124,16 @@ impl PersistenceStore {
     ) -> Result<bool, TempestError> {
         let (select_sql, delete_sql) = match self.dialect {
             DatabaseDialect::Postgres => (
-                "SELECT artifact_token_hash FROM tempest_boot_sessions WHERE client_ip = $1",
-                "DELETE FROM tempest_boot_sessions WHERE client_ip = $1 AND artifact_token_hash = $2",
+                "SELECT artifact_token_hash FROM tempest_boot_sessions
+                 WHERE cluster_id = :cluster AND client_ip = $1",
+                "DELETE FROM tempest_boot_sessions
+                 WHERE cluster_id = :cluster AND client_ip = $1 AND artifact_token_hash = $2",
             ),
             DatabaseDialect::MySql => (
-                "SELECT artifact_token_hash FROM tempest_boot_sessions WHERE client_ip = ? FOR UPDATE",
-                "DELETE FROM tempest_boot_sessions WHERE client_ip = ? AND artifact_token_hash = ?",
+                "SELECT artifact_token_hash FROM tempest_boot_sessions
+                 WHERE cluster_id = :cluster AND client_ip = ? FOR UPDATE",
+                "DELETE FROM tempest_boot_sessions
+                 WHERE cluster_id = :cluster AND client_ip = ? AND artifact_token_hash = ?",
             ),
         };
         let mut tx = self
@@ -1967,7 +2142,7 @@ impl PersistenceStore {
             .await
             .map_err(|e| persistence_error("begin token-matched session deletion", e))?;
         self.lock_state_revision(&mut tx).await?;
-        let current = sqlx::query(select_sql)
+        let current = sqlx::query(&self.scoped(select_sql))
             .bind(client_ip.to_string())
             .fetch_optional(tx.executor())
             .await
@@ -1982,7 +2157,7 @@ impl PersistenceStore {
         if current_hash.as_deref() != Some(expected_hash.as_str()) {
             return Ok(false);
         }
-        let removed = sqlx::query(delete_sql)
+        let removed = sqlx::query(&self.scoped(delete_sql))
             .bind(client_ip.to_string())
             .bind(expected_hash)
             .execute(tx.executor())
@@ -2002,8 +2177,12 @@ impl PersistenceStore {
     /// Deletes sessions whose stored UTC expiration is not later than now.
     pub async fn prune_expired_boot_sessions(&self) -> Result<(), TempestError> {
         let sql = match self.dialect {
-            DatabaseDialect::Postgres => "DELETE FROM tempest_boot_sessions WHERE expires_at <= $1",
-            DatabaseDialect::MySql => "DELETE FROM tempest_boot_sessions WHERE expires_at <= ?",
+            DatabaseDialect::Postgres => {
+                "DELETE FROM tempest_boot_sessions WHERE cluster_id = :cluster AND expires_at <= $1"
+            }
+            DatabaseDialect::MySql => {
+                "DELETE FROM tempest_boot_sessions WHERE cluster_id = :cluster AND expires_at <= ?"
+            }
         };
         let mut tx = self
             .pool
@@ -2011,7 +2190,7 @@ impl PersistenceStore {
             .await
             .map_err(|e| persistence_error("begin boot session pruning", e))?;
         self.lock_state_revision(&mut tx).await?;
-        let removed = sqlx::query(sql)
+        let removed = sqlx::query(&self.scoped(sql))
             .bind(crate::timestamp::to_rfc3339(jiff::Timestamp::now()))
             .execute(tx.executor())
             .await
@@ -2062,7 +2241,7 @@ impl PersistenceStore {
                     base_boot_profile, base_group_id, base_version_id, base_manifest_digest,
                     artifact_token_hash, expires_at
              FROM tempest_boot_sessions
-             WHERE expires_at > $1
+             WHERE cluster_id = :cluster AND expires_at > $1
              ORDER BY expires_at DESC
              LIMIT $2"
             }
@@ -2072,12 +2251,12 @@ impl PersistenceStore {
                     base_boot_profile, base_group_id, base_version_id, base_manifest_digest,
                     artifact_token_hash, expires_at
              FROM tempest_boot_sessions
-             WHERE expires_at > ?
+             WHERE cluster_id = :cluster AND expires_at > ?
              ORDER BY expires_at DESC
              LIMIT ?"
             }
         };
-        let rows = sqlx::query(sql)
+        let rows = sqlx::query(&self.scoped(sql))
             .bind(crate::timestamp::to_rfc3339(jiff::Timestamp::now()))
             .bind(fetch_limit)
             .fetch_all(connection)
@@ -2369,6 +2548,10 @@ where
 mod pin_tests;
 
 #[cfg(test)]
+#[path = "persistence/cluster_tests.rs"]
+mod cluster_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2505,7 +2688,9 @@ mod tests {
     }
 
     async fn assert_control_snapshot_waits_for_the_complete_mutation(database_url: String) {
-        let store = PersistenceStore::connect(&database_url).await.unwrap();
+        let store = PersistenceStore::connect(&database_url, &Default::default())
+            .await
+            .unwrap();
         let profile = format!("snapshot-{}", uuid::Uuid::new_v4());
         let group = version_group(&profile, "release", 1);
         store.persist_version_group(&group, 0).await.unwrap();
@@ -2570,7 +2755,9 @@ mod tests {
     }
 
     async fn assert_concurrent_version_writers_reject_stale_revision(database_url: String) {
-        let store = PersistenceStore::connect(&database_url).await.unwrap();
+        let store = PersistenceStore::connect(&database_url, &Default::default())
+            .await
+            .unwrap();
         let profile = format!(
             "cas-{}-{}",
             std::process::id(),
@@ -2637,7 +2824,9 @@ mod tests {
     }
 
     async fn assert_durable_group_retention(database_url: String) {
-        let store = PersistenceStore::connect(&database_url).await.unwrap();
+        let store = PersistenceStore::connect(&database_url, &Default::default())
+            .await
+            .unwrap();
         let profile = format!(
             "retention-{}-{}",
             std::process::id(),
@@ -2713,7 +2902,9 @@ mod tests {
     }
 
     async fn assert_boot_session_pin_rejects_stale_epoch(database_url: String) {
-        let store = PersistenceStore::connect(&database_url).await.unwrap();
+        let store = PersistenceStore::connect(&database_url, &Default::default())
+            .await
+            .unwrap();
         let client_ip = IpAddr::V6(std::net::Ipv6Addr::from(uuid::Uuid::new_v4().as_u128()));
         let profile = format!("epoch-{}", uuid::Uuid::new_v4());
         let group = version_group(&profile, "release-a", 1);
@@ -2760,7 +2951,9 @@ mod tests {
             return;
         };
         let _database_slot = super::test_database_slot().await;
-        let store = PersistenceStore::connect(&database_url).await.unwrap();
+        let store = PersistenceStore::connect(&database_url, &Default::default())
+            .await
+            .unwrap();
         let ip = IpAddr::V6(std::net::Ipv6Addr::from(uuid::Uuid::new_v4().as_u128()));
         let entry = BootSessionEntry {
             trace_id: None,
@@ -2800,7 +2993,9 @@ mod tests {
             return;
         };
         let _database_slot = super::test_database_slot().await;
-        let store = PersistenceStore::connect(&database_url).await.unwrap();
+        let store = PersistenceStore::connect(&database_url, &Default::default())
+            .await
+            .unwrap();
         let first = IpAddr::V6(std::net::Ipv6Addr::from(uuid::Uuid::new_v4().as_u128()));
         let second = IpAddr::V6(std::net::Ipv6Addr::from(uuid::Uuid::new_v4().as_u128()));
         let entry = BootSessionEntry {

@@ -126,9 +126,13 @@ impl TracedTransaction<'_> {
         result
     }
 
-    #[cfg(test)]
     pub(crate) async fn rollback(self) -> Result<(), Error> {
-        self.inner.rollback().await
+        let span = transaction_span("ROLLBACK", self.system);
+        let result = self.inner.rollback().instrument(span.clone()).await;
+        if let Err(error) = &result {
+            record_error(&span, error);
+        }
+        result
     }
 }
 
@@ -143,6 +147,11 @@ impl TracedPoolConnection {
             inner: &mut self.inner,
             system: self.system,
         }
+    }
+
+    /// Closes the connection instead of returning it to the pool when dropped.
+    pub(crate) fn close_on_drop(&mut self) {
+        self.inner.close_on_drop();
     }
 }
 

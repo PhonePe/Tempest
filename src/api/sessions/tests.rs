@@ -172,7 +172,7 @@ async fn sql_batch_failure_does_not_publish_any_session() {
     };
     let _database_slot = crate::persistence::test_database_slot().await;
     let store = Arc::new(
-        crate::persistence::PersistenceStore::connect(&url)
+        crate::persistence::PersistenceStore::connect(&url, &Default::default())
             .await
             .unwrap(),
     );
@@ -222,7 +222,7 @@ async fn sql_registration_queue_is_bounded_and_groups_commits() {
 #[cfg(feature = "sql-persistence")]
 async fn assert_registration_queue_is_bounded_and_groups_commits(url: String) {
     let store = Arc::new(
-        crate::persistence::PersistenceStore::connect(&url)
+        crate::persistence::PersistenceStore::connect(&url, &Default::default())
             .await
             .unwrap(),
     );
@@ -290,7 +290,7 @@ async fn disconnected_sql_registration_finishes_durable_publication() {
 #[cfg(feature = "sql-persistence")]
 async fn assert_disconnected_registration_finishes_durable_publication(url: String) {
     let store = Arc::new(
-        crate::persistence::PersistenceStore::connect(&url)
+        crate::persistence::PersistenceStore::connect(&url, &Default::default())
             .await
             .unwrap(),
     );
@@ -359,7 +359,7 @@ async fn assert_disconnected_revocation_finishes_durable_and_local_deletion(url:
     use axum::extract::{Path, State};
 
     let store = Arc::new(
-        crate::persistence::PersistenceStore::connect(&url)
+        crate::persistence::PersistenceStore::connect(&url, &Default::default())
             .await
             .unwrap(),
     );
@@ -447,7 +447,7 @@ async fn assert_peer_registration_and_rotation(url: String) {
     config.server.root = root.path().to_owned();
     config.api.api_key = Some("test-key".into());
     let store = Arc::new(
-        crate::persistence::PersistenceStore::connect(&url)
+        crate::persistence::PersistenceStore::connect(&url, &Default::default())
             .await
             .unwrap(),
     );
@@ -457,7 +457,7 @@ async fn assert_peer_registration_and_rotation(url: String) {
         .unwrap()
         .state();
     let peer_store = Arc::new(
-        crate::persistence::PersistenceStore::connect(&url)
+        crate::persistence::PersistenceStore::connect(&url, &Default::default())
             .await
             .unwrap(),
     );
@@ -517,7 +517,7 @@ async fn sql_registration_rejects_stale_issuers_and_releases() {
         let mut config = TempestConfig::default();
         config.server.root = root.path().to_owned();
         let store = Arc::new(
-            crate::persistence::PersistenceStore::connect(&url)
+            crate::persistence::PersistenceStore::connect(&url, &Default::default())
                 .await
                 .unwrap(),
         );
@@ -664,10 +664,10 @@ async fn sql_first_pin_rejects_stale_release_and_deletion_cannot_see_remote_tran
         let mut config = TempestConfig::default();
         config.server.root = root.path().to_owned();
         config.api.api_key = Some("test-key".into());
-        let store = Arc::new(crate::persistence::PersistenceStore::connect(&url).await.unwrap());
+        let store = Arc::new(crate::persistence::PersistenceStore::connect(&url, &Default::default()).await.unwrap());
         let writer = TftpServer::builder(config.clone())
             .with_persistence(store.clone()).build().unwrap().state();
-        let peer_store = Arc::new(crate::persistence::PersistenceStore::connect(&url).await.unwrap());
+        let peer_store = Arc::new(crate::persistence::PersistenceStore::connect(&url, &Default::default()).await.unwrap());
         let peer = TftpServer::builder(config)
             .with_persistence(peer_store).build().unwrap().state();
         let ip = "192.0.2.40".parse().unwrap();
@@ -731,7 +731,7 @@ async fn sql_revocation_uses_durable_identity_despite_stale_local_cache() {
     with_isolated_database(|url| async move {
         use axum::extract::{Path, State};
         let store = Arc::new(
-            crate::persistence::PersistenceStore::connect(&url)
+            crate::persistence::PersistenceStore::connect(&url, &Default::default())
                 .await
                 .unwrap(),
         );

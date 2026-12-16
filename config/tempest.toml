@@ -215,6 +215,17 @@ enabled = false
 # Requires server.max_concurrent_transfers + api.max_connections <= 4096.
 coordinated_deletion = false
 # database_url = "env:TEMPEST_DATABASE_URL"
+# Control-state namespace when several clusters (groups of nodes) share one
+# database. Each cluster has independent releases, sessions, revisions,
+# retention limits, serving mode and deletion lease; a node reads and writes
+# only its own cluster's rows. Lowercase ASCII matching
+# ^[a-z0-9][a-z0-9_-]{0,63}$; anything else fails configuration loading. Rows written before
+# clusters existed belong to "default", which starts implicitly only while the
+# database holds no other cluster. Create any other cluster (and "default"
+# after that) once with `tempest --create-sql-cluster`; startup refuses a
+# cluster never created.
+# Give each cluster its own artifact root.
+# cluster_id = "default"
 # sync_interval_secs = 5
 # Ordinary SQL reads stop when the last validated snapshot reaches this age.
 # Range 1-86400 seconds; must exceed sync_interval_secs in ordinary mode.

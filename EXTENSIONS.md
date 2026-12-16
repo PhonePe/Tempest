@@ -22,9 +22,14 @@ installed with `TftpServer::builder`.
 Public manifest, version-group, and audit-entry UTC timestamps use
 `jiff::Timestamp`.
 
-SQL compositions may recover abandoned readers with
+SQL compositions connect with `PersistenceStore::connect(database_url,
+cluster_id)`; the store reads and writes only that cluster's control state.
+`connect` refuses a cluster that does not exist, except `default` in a
+database without clusters;
+`PersistenceStore::create_cluster(database_url, cluster_id)` creates it once.
+They may recover abandoned readers of one cluster with
 `PersistenceStore::recover_abandoned_readers` only after every serving process
-is stopped and fenced. The confirmation does not detect disconnected readers;
+of that cluster is stopped and fenced. The confirmation does not detect disconnected readers;
 see [offline reader recovery](docs/guides/deletion.md#offline-reader-recovery).
 
 Depend on a signed release tag under the `tempest` crate alias so imports stay

@@ -56,7 +56,7 @@ async fn assert_reader_count(store: &PersistenceStore, expected: i64) {
             .fetch_one(&store.pool)
             .await
             .unwrap();
-    let actual: i64 = sqlx::query_scalar(store.coordination_sql(
+    let actual: i64 = sqlx::query_scalar(store.dialect_sql(
         "SELECT CAST(COUNT(*) AS BIGINT) FROM tempest_group_readers",
         "SELECT CAST(COUNT(*) AS SIGNED) FROM tempest_group_readers",
     ))
@@ -103,7 +103,7 @@ async fn session_batches_check_each_distinct_group_with_two_bounded_queries() {
         assert!(store.reject_reserved_groups(&mut tx, &pairs).await.is_err());
         drop(tx);
 
-        sqlx::query("INSERT INTO tempest_group_tombstones (boot_profile, group_id, names_json) VALUES ('other-profile', 'release', '[]')")
+        sqlx::query("INSERT INTO tempest_group_tombstones (cluster_id, boot_profile, group_id, names_json) VALUES ('default', 'other-profile', 'release', '[]')")
             .execute(&store.pool).await.unwrap();
         store.persist_boot_sessions(&entries).await.unwrap();
         let last = &mut entries.last_mut().unwrap().1;
@@ -113,9 +113,9 @@ async fn session_batches_check_each_distinct_group_with_two_bounded_queries() {
         assert!(matches!(store.persist_boot_sessions(&entries).await, Err(TempestError::Conflict(_))));
         assert_eq!(store.state_revision().await.unwrap(), revision);
         sqlx::query("DELETE FROM tempest_group_tombstones").execute(&store.pool).await.unwrap();
-        sqlx::query(store.coordination_sql(
-            "INSERT INTO tempest_group_deletion_reservations (operation_id, boot_profile, group_id, version_id, manifest_digest) VALUES ($1, 'other-profile', 'release', 1, $2)",
-            "INSERT INTO tempest_group_deletion_reservations (operation_id, boot_profile, group_id, version_id, manifest_digest) VALUES (?, 'other-profile', 'release', 1, ?)",
+        sqlx::query(store.dialect_sql(
+            "INSERT INTO tempest_group_deletion_reservations (cluster_id, operation_id, boot_profile, group_id, version_id, manifest_digest) VALUES ('default', $1, 'other-profile', 'release', 1, $2)",
+            "INSERT INTO tempest_group_deletion_reservations (cluster_id, operation_id, boot_profile, group_id, version_id, manifest_digest) VALUES ('default', ?, 'other-profile', 'release', 1, ?)",
         )).bind(id().0).bind(&identity.digest).execute(&store.pool).await.unwrap();
         assert!(matches!(store.persist_boot_sessions(&entries).await, Err(TempestError::Conflict(_))));
         assert_eq!(store.state_revision().await.unwrap(), revision);
@@ -167,15 +167,13 @@ async fn reader_capacity_is_transactional_idempotent_and_backfilled_once() {
             .execute(&store.pool)
             .await
             .unwrap();
-        store.migrate().await.unwrap();
+        store.migrate(false).await.unwrap();
         assert_reader_count(&store, 1).await;
-        let (result, statements) = recorded_queries(store.migrate()).await;
+        let (result, statements) = recorded_queries(store.migrate(false)).await;
         result.unwrap();
-        assert!(
-            statements
-                .iter()
-                .all(|query| !query.contains("FROM tempest_group_readers LIMIT 4097"))
-        );
+        assert!(statements.iter().all(|query| {
+            !query.contains("FROM tempest_group_readers WHERE cluster_id = 'default' LIMIT 4097")
+        }));
         assert_reader_count(&store, 1).await;
         store.ensure_serving_admission(true).await.unwrap();
         assert_eq!(store.recover_reader_bookkeeping().await.unwrap(), 1);
@@ -464,10 +462,10 @@ async fn ordinary_snapshot_age_bounds_http_tftp_and_readiness_and_recovers() {
 async fn fill_managed_name_index(store: &PersistenceStore, count: usize) {
     for start in (0..count).step_by(500) {
         let rows: Vec<_> = (start..(start + 500).min(count))
-            .map(|index| format!("('{index:064x}')"))
+            .map(|index| format!("('default', '{index:064x}')"))
             .collect();
         sqlx::query(&format!(
-            "INSERT INTO tempest_managed_names (name_hash) VALUES {}",
+            "INSERT INTO tempest_managed_names (cluster_id, name_hash) VALUES {}",
             rows.join(",")
         ))
         .execute(&store.pool)
@@ -477,7 +475,7 @@ async fn fill_managed_name_index(store: &PersistenceStore, count: usize) {
 }
 
 async fn managed_name_count(store: &PersistenceStore) -> i64 {
-    sqlx::query_scalar(store.coordination_sql(
+    sqlx::query_scalar(store.dialect_sql(
         "SELECT CAST(COUNT(*) AS BIGINT) FROM tempest_managed_names",
         "SELECT CAST(COUNT(*) AS SIGNED) FROM tempest_managed_names",
     ))
@@ -501,7 +499,7 @@ async fn ordinary_sql_releases_ignore_a_full_permanent_managed_name_index() {
             .unwrap();
         let group = super::super::tests::version_group("coordination", "ordinary", 2);
         store.persist_version_group(&group, 2).await.unwrap();
-        store.migrate().await.unwrap();
+        store.migrate(false).await.unwrap();
         assert_eq!(managed_name_count(&store).await, 20_000);
         let ready: i32 =
             sqlx::query_scalar("SELECT ownership_ready FROM tempest_deletion_safety WHERE id = 1")
@@ -522,9 +520,9 @@ async fn deletion_mode_backfills_managed_names_after_ordinary_publication() {
             .await
             .unwrap();
         use sha2::{Digest, Sha256};
-        sqlx::query(store.coordination_sql(
-            "INSERT INTO tempest_managed_names (name_hash) VALUES ($1)",
-            "INSERT INTO tempest_managed_names (name_hash) VALUES (?)",
+        sqlx::query(store.dialect_sql(
+            "INSERT INTO tempest_managed_names (cluster_id, name_hash) VALUES ('default', $1)",
+            "INSERT INTO tempest_managed_names (cluster_id, name_hash) VALUES ('default', ?)",
         ))
         .bind(hex::encode(Sha256::digest(b"retired-kernel")))
         .execute(&store.pool)
@@ -536,8 +534,10 @@ async fn deletion_mode_backfills_managed_names_after_ordinary_publication() {
         store.persist_version_group(&group, 2).await.unwrap();
         assert_eq!(managed_name_count(&store).await, 1);
         drop(store);
+        // The documented offline ordinary-to-deletion migration for one cluster.
         sqlx::query(
-            "UPDATE tempest_serving_namespace SET protocol = 3 WHERE id = 1 AND protocol = 2",
+            "UPDATE tempest_serving_namespace SET protocol = 6
+             WHERE cluster_id = 'default' AND id = 1 AND protocol = 5",
         )
         .execute(&peer.pool)
         .await
@@ -782,10 +782,10 @@ async fn unicode_tombstones_survive_ascii_schema_upgrade_and_fence_exact_names()
         if store.dialect == DatabaseDialect::MySql {
             sqlx::query("ALTER TABLE tempest_group_tombstones MODIFY COLUMN names_json TEXT CHARACTER SET ascii COLLATE ascii_bin NOT NULL")
                 .execute(&store.pool).await.unwrap();
-            sqlx::query("INSERT INTO tempest_group_tombstones (boot_profile, group_id, names_json) VALUES ('legacy', 'legacy', '[\"legacy/kernel\"]')")
+            sqlx::query("INSERT INTO tempest_group_tombstones (cluster_id, boot_profile, group_id, names_json) VALUES ('default', 'legacy', 'legacy', '[\"legacy/kernel\"]')")
                 .execute(&store.pool).await.unwrap();
-            store.migrate().await.unwrap();
-            store.migrate().await.unwrap(); // idempotent and preserves legacy data
+            store.migrate(false).await.unwrap();
+            store.migrate(false).await.unwrap(); // idempotent and preserves legacy data
             let row = sqlx::query("SELECT names_json FROM tempest_group_tombstones WHERE group_id = 'legacy'").fetch_one(&store.pool).await.unwrap();
             assert_eq!(row_text(&row, "names_json").unwrap(), "[\"legacy/kernel\"]");
         }
@@ -1041,7 +1041,9 @@ async fn standalone_servers_enforce_attached_store_admission_without_cli_configu
             .unwrap();
         let assert_namespace_refusal = |error| match error {
             TempestError::Persistence(reason) => assert!(
-                reason.starts_with("acquire serving namespace (another server may own it): "),
+                reason.starts_with(
+                    "acquire serving namespace of cluster default (another server may own it): "
+                ),
                 "unexpected persistence refusal: {reason}",
             ),
             TempestError::PersistenceBusy(reason) => {
@@ -1095,7 +1097,7 @@ async fn retention_cannot_remove_durable_readers_or_reserved_groups() {
             .unwrap();
         let original = row_text(&original, "files_json").unwrap();
         let oversized = "x".repeat(super::super::MAX_PERSISTED_JSON_BYTES + 1);
-        let update = store.coordination_sql(
+        let update = store.dialect_sql(
             "UPDATE tempest_version_groups SET files_json = $1",
             "UPDATE tempest_version_groups SET files_json = ?",
         );
@@ -1118,7 +1120,7 @@ async fn retention_cannot_remove_durable_readers_or_reserved_groups() {
                 .await
                 .unwrap();
             assert!(peer.enforce_version_group_retention().await.is_err());
-            let count: i64 = sqlx::query_scalar(store.coordination_sql(
+            let count: i64 = sqlx::query_scalar(store.dialect_sql(
                 "SELECT CAST(COUNT(*) AS BIGINT) FROM tempest_version_groups",
                 "SELECT CAST(COUNT(*) AS SIGNED) FROM tempest_version_groups",
             ))
@@ -1265,7 +1267,7 @@ async fn permanent_deletion_capacity_preserves_http_serving_and_ownership_fences
                 .await
                 .is_err()
         );
-        let tombstones: i64 = sqlx::query_scalar(store.coordination_sql(
+        let tombstones: i64 = sqlx::query_scalar(store.dialect_sql(
             "SELECT CAST(COUNT(*) AS BIGINT) FROM tempest_group_tombstones",
             "SELECT CAST(COUNT(*) AS SIGNED) FROM tempest_group_tombstones",
         ))
@@ -1341,7 +1343,7 @@ async fn sql_delete_error_rolls_back_reservation_tombstone_and_revisions() {
         assert!(sqlx::query("SELECT group_id FROM tempest_group_tombstones").fetch_optional(&peer.pool).await.unwrap().is_none());
         assert!(sqlx::query("SELECT operation_id FROM tempest_group_deletion_reservations").fetch_optional(&peer.pool).await.unwrap().is_none());
         peer.preview_sql_group_deletion(&group).await.unwrap();
-        let drop_trigger = store.coordination_sql(
+        let drop_trigger = store.dialect_sql(
             "DROP TRIGGER refuse_group_delete ON tempest_version_groups",
             "DROP TRIGGER refuse_group_delete",
         );
@@ -1359,9 +1361,9 @@ async fn offline_reader_recovery_requires_exclusion_and_preserves_deletion_fence
         store.acquire_group_reader(&identity, &reader).await.unwrap();
         sqlx::query("UPDATE tempest_deletion_safety SET reader_tracking_exhausted = 1 WHERE id = 1")
             .execute(&store.pool).await.unwrap();
-        sqlx::query(store.coordination_sql(
-            "INSERT INTO tempest_group_tombstones (boot_profile, group_id, names_json) VALUES ($1, 'retired', '[]')",
-            "INSERT INTO tempest_group_tombstones (boot_profile, group_id, names_json) VALUES (?, 'retired', '[]')",
+        sqlx::query(store.dialect_sql(
+            "INSERT INTO tempest_group_tombstones (cluster_id, boot_profile, group_id, names_json) VALUES ('default', $1, 'retired', '[]')",
+            "INSERT INTO tempest_group_tombstones (cluster_id, boot_profile, group_id, names_json) VALUES ('default', ?, 'retired', '[]')",
         )).bind(&identity.profile).execute(&store.pool).await.unwrap();
         assert!(peer.recover_reader_bookkeeping().await.is_err());
         kill_serving_connection(&store, &peer).await;
@@ -1387,7 +1389,7 @@ async fn offline_reader_recovery_requires_exclusion_and_preserves_deletion_fence
 #[tokio::test]
 async fn offline_reader_recovery_refuses_ordinary_namespaces_and_missing_confirmation() {
     assert!(
-        PersistenceStore::recover_abandoned_readers("invalid://unused", false)
+        PersistenceStore::recover_abandoned_readers("invalid://unused", &Default::default(), false)
             .await
             .is_err()
     );
@@ -1409,7 +1411,7 @@ async fn offline_reader_recovery_preserves_releases_and_skips_startup_migrations
                 kill_serving_connection(&store, &peer).await;
             }
             let oversized = "x".repeat(super::super::MAX_PERSISTED_JSON_BYTES + 1);
-            sqlx::query(store.coordination_sql(
+            sqlx::query(store.dialect_sql(
                 "UPDATE tempest_version_groups SET files_json = $1",
                 "UPDATE tempest_version_groups SET files_json = ?",
             ))
@@ -1423,7 +1425,8 @@ async fn offline_reader_recovery_preserves_releases_and_skips_startup_migrations
                 .unwrap();
             let revision = peer.state_revision().await.unwrap();
 
-            let recovered = PersistenceStore::recover_abandoned_readers(&url, true).await;
+            let recovered =
+                PersistenceStore::recover_abandoned_readers(&url, &Default::default(), true).await;
             if stop_owner {
                 assert_eq!(recovered.unwrap(), 1);
             } else {
@@ -1444,7 +1447,9 @@ async fn offline_reader_recovery_preserves_releases_and_skips_startup_migrations
             );
 
             if !exclusive {
-                let restarted = PersistenceStore::connect(&url).await.unwrap();
+                let restarted = PersistenceStore::connect(&url, &Default::default())
+                    .await
+                    .unwrap();
                 assert!(restarted.load_version_groups().await.unwrap().is_empty());
                 assert!(
                     restarted
@@ -1554,11 +1559,13 @@ async fn serving_namespace_excludes_other_nodes_and_recovers_only_after_owner_st
         // (metadata-lock waits are unbounded), so this bound still detects a
         // hang while tolerating full migrations under coverage instrumentation.
         let url = fixture_database_url(&peer).await;
-        let newcomer =
-            tokio::time::timeout(Duration::from_secs(30), PersistenceStore::connect(&url))
-                .await
-                .unwrap()
-                .unwrap();
+        let newcomer = tokio::time::timeout(
+            Duration::from_secs(30),
+            PersistenceStore::connect(&url, &Default::default()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let group = super::super::tests::version_group("control-writer", "release", 2);
         newcomer.persist_version_group(&group, 0).await.unwrap();
         assert!(newcomer.ensure_serving_admission(true).await.is_err());
@@ -1569,6 +1576,37 @@ async fn serving_namespace_excludes_other_nodes_and_recovers_only_after_owner_st
         peer.ensure_serving_admission(true).await.unwrap();
         assert!(newcomer.ensure_serving_admission(false).await.is_err());
         assert!(newcomer.ensure_serving_admission(true).await.is_err());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn refused_serving_admission_releases_the_namespace_lock_before_returning() {
+    with_fixture(|store, peer, _| async move {
+        store.ensure_serving_admission(true).await.unwrap();
+        let owner = store.clone();
+        store.stop_serving_for_test().await;
+        let acquire = owner.scoped(
+            "SELECT protocol FROM tempest_serving_namespace
+             WHERE cluster_id = :cluster AND id = 1 FOR UPDATE NOWAIT",
+        );
+        // The refusal takes the row lock before it rejects the mode. Releasing
+        // it only through a deferred rollback would let the rightful owner's
+        // NOWAIT acquisition fail spuriously right after the refusal returns.
+        let mut connection = owner.pool.acquire().await.unwrap();
+        for attempt in 0..50 {
+            assert!(peer.ensure_serving_admission(false).await.is_err());
+            // One autocommit statement on a held connection, sent before the
+            // refused connection's return-to-pool task could flush a deferred
+            // rollback.
+            let acquired = sqlx::query_scalar::<_, i32>(&acquire)
+                .fetch_one(connection.executor())
+                .await;
+            assert!(
+                acquired.is_ok(),
+                "attempt {attempt}: a refused admission still held the namespace lock: {acquired:?}"
+            );
+        }
     })
     .await;
 }
@@ -1900,7 +1938,7 @@ fn pin(identity: &GroupIdentity) -> BootChainPin {
 }
 
 async fn fixture_database_url(store: &PersistenceStore) -> String {
-    let row = sqlx::query(store.coordination_sql(
+    let row = sqlx::query(store.dialect_sql(
         "SELECT CAST(current_database() AS TEXT) AS name",
         "SELECT DATABASE() AS name",
     ))
@@ -1938,10 +1976,10 @@ where
     let mut options: sqlx::any::AnyConnectOptions = url.parse().unwrap();
     options.database_url.set_path(&format!("/{database}"));
     let result = tokio::spawn(async move {
-        let store = PersistenceStore::connect(options.database_url.as_str())
+        let store = PersistenceStore::connect(options.database_url.as_str(), &Default::default())
             .await
             .unwrap();
-        let peer = PersistenceStore::connect(options.database_url.as_str())
+        let peer = PersistenceStore::connect(options.database_url.as_str(), &Default::default())
             .await
             .unwrap();
         let group = super::super::tests::version_group("coordination", "release", 1);
@@ -2366,7 +2404,7 @@ async fn active_and_live_session_checks_use_durable_state_but_readers_never_expi
             peer.reserve_group_deletion(&identity, &id()).await,
             Err(CoordinationError::ReadersPresent)
         ));
-        store.migrate().await.unwrap(); // restart/migration must not reap readers
+        store.migrate(false).await.unwrap(); // restart/migration must not reap readers
         assert!(matches!(
             peer.reserve_group_deletion(&identity, &id()).await,
             Err(CoordinationError::ReadersPresent)
@@ -2379,7 +2417,7 @@ async fn active_and_live_session_checks_use_durable_state_but_readers_never_expi
         peer.reserve_group_deletion(&identity, &reservation)
             .await
             .unwrap();
-        store.migrate().await.unwrap();
+        store.migrate(false).await.unwrap();
         assert!(matches!(
             store.acquire_group_reader(&identity, &id()).await,
             Err(CoordinationError::Reserved)
@@ -2401,9 +2439,9 @@ async fn durable_caps_refuse_without_eviction_and_allow_exact_retries_and_releas
             // Only generated numeric hex and fixed fixture literals enter this
             // statement. Any's QueryBuilder placeholders are not portable to PG.
             let values = (start..(start + 256).min(MAX_READERS - 1))
-                .map(|value| format!("('{value:032x}', 'unknown', 'unknown', 1, '{}')", "00".repeat(32)))
+                .map(|value| format!("('default', '{value:032x}', 'unknown', 'unknown', 1, '{}')", "00".repeat(32)))
                 .collect::<Vec<_>>().join(",");
-            sqlx::query(&format!("INSERT INTO tempest_group_readers (operation_id, boot_profile, group_id, version_id, manifest_digest) VALUES {values}"))
+            sqlx::query(&format!("INSERT INTO tempest_group_readers (cluster_id, operation_id, boot_profile, group_id, version_id, manifest_digest) VALUES {values}"))
                 .execute(tx.executor()).await.unwrap();
         }
         sqlx::query("UPDATE tempest_reader_capacity SET registered_count = 4096 WHERE id = 1")

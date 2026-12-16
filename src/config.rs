@@ -971,6 +971,11 @@ pub struct PersistenceConfig {
     /// Maximum age of ordinary SQL serving state; zero cannot disable the bound.
     #[serde(default = "default_persistence_max_snapshot_age_secs")]
     pub max_snapshot_age_secs: u64,
+
+    /// Cluster whose control state this node reads and writes in a database
+    /// shared by several clusters; see [`ClusterId`].
+    #[serde(default)]
+    pub cluster_id: ClusterId,
 }
 
 impl std::fmt::Debug for PersistenceConfig {
@@ -984,6 +989,7 @@ impl std::fmt::Debug for PersistenceConfig {
             )
             .field("sync_interval_secs", &self.sync_interval_secs)
             .field("max_snapshot_age_secs", &self.max_snapshot_age_secs)
+            .field("cluster_id", &self.cluster_id)
             .finish()
     }
 }
@@ -996,7 +1002,86 @@ impl Default for PersistenceConfig {
             database_url: None,
             sync_interval_secs: default_persistence_sync_interval_secs(),
             max_snapshot_age_secs: default_persistence_max_snapshot_age_secs(),
+            cluster_id: ClusterId::default(),
         }
+    }
+}
+
+/// Cluster of single-cluster deployments and of rows written before clusters existed.
+pub const DEFAULT_CLUSTER_ID: &str = "default";
+
+/// Validated identity of a group of nodes sharing SQL control state.
+///
+/// One to 64 ASCII characters: a lowercase letter or digit followed by
+/// lowercase letters, digits, `_` or `-`. The restricted alphabet is a safety
+/// invariant: SQL persistence embeds the ID in statements as a literal, so it
+/// can never need quoting or escaping. Only [`FromStr`](std::str::FromStr) and
+/// [`Default`] construct one.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct ClusterId(std::sync::Arc<str>);
+
+impl ClusterId {
+    /// The validated identifier.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Whether this is [`DEFAULT_CLUSTER_ID`].
+    pub fn is_default(&self) -> bool {
+        &*self.0 == DEFAULT_CLUSTER_ID
+    }
+}
+
+impl Default for ClusterId {
+    fn default() -> Self {
+        Self(DEFAULT_CLUSTER_ID.into())
+    }
+}
+
+impl std::str::FromStr for ClusterId {
+    type Err = crate::error::TempestError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        let bytes = value.as_bytes();
+        let valid = matches!(bytes.first(), Some(b'a'..=b'z' | b'0'..=b'9'))
+            && bytes.len() <= 64
+            && bytes
+                .iter()
+                .all(|byte| matches!(byte, b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-'));
+        if valid {
+            Ok(Self(value.into()))
+        } else {
+            Err(crate::error::TempestError::Config(
+                "persistence.cluster_id must match ^[a-z0-9][a-z0-9_-]{0,63}$".into(),
+            ))
+        }
+    }
+}
+
+impl TryFrom<String> for ClusterId {
+    type Error = crate::error::TempestError;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl From<ClusterId> for String {
+    fn from(value: ClusterId) -> Self {
+        value.0.as_ref().into()
+    }
+}
+
+impl std::fmt::Display for ClusterId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::fmt::Debug for ClusterId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&*self.0, f)
     }
 }
 
@@ -1391,6 +1476,58 @@ mod tests {
             panic!("the builder must enforce the deletion reader budget");
         };
         assert!(error.to_string().contains("concurrent readers"), "{error}");
+    }
+
+    #[test]
+    fn persistence_cluster_id_defaults_and_rejects_ambiguous_names() {
+        let parsed: TempestConfig = toml::from_str("").unwrap();
+        assert!(parsed.persistence.cluster_id.is_default());
+        assert_eq!(parsed.persistence.cluster_id.as_str(), DEFAULT_CLUSTER_ID);
+        assert!(format!("{:?}", parsed.persistence).contains("cluster_id: \"default\""));
+
+        let longest = "a".repeat(64);
+        for valid in ["cl1", "0", "site1_cl-2", longest.as_str()] {
+            let id: ClusterId = valid.parse().unwrap();
+            assert_eq!(id.to_string(), valid);
+            assert!(!id.is_default());
+        }
+        let too_long = "a".repeat(65);
+        for invalid in [
+            "",
+            "-cl1",
+            "_cl1",
+            "Cl1",
+            "cl 1",
+            "cl.1",
+            "cl'1",
+            "clé",
+            too_long.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    invalid.parse::<ClusterId>(),
+                    Err(crate::error::TempestError::Config(_))
+                ),
+                "{invalid:?}"
+            );
+        }
+
+        let error = toml::from_str::<TempestConfig>("[persistence]\ncluster_id = \"CL1\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("persistence.cluster_id must match"),
+            "{error}"
+        );
+        let round_trip: TempestConfig = toml::from_str(
+            &toml::to_string(
+                &toml::from_str::<TempestConfig>("[persistence]\ncluster_id = \"site1-cl1\"\n")
+                    .unwrap(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(round_trip.persistence.cluster_id.as_str(), "site1-cl1");
     }
 
     #[test]

@@ -123,6 +123,9 @@ tempfile = "3"
 tokio-test = "0.4"
 tower = "0.5"
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics", "testing", "experimental_metrics_custom_reader"] }
+# Parses production sources to prove every SQL statement is cluster-scoped.
+proc-macro2 = "1"
+syn = { version = "2", features = ["full", "visit"] }
 
 [[bench]]
 name = "protocol_hotpaths"

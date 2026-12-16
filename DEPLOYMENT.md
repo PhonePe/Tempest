@@ -184,6 +184,104 @@ Use load-balancer affinity for a boot epoch, distribute artifacts before
 activation, and health-check every node's local files. A stronger global cutover
 requires an external orchestration barrier.
 
+### Multiple clusters on one database
+
+A cluster is the group of Tempest nodes that share one control-state
+namespace. Clusters that must not share control state (for example `cl1` and
+`cl2` in one site) can share one PostgreSQL or MySQL database by setting a
+distinct `persistence.cluster_id` on each cluster's nodes:
+
+```toml
+[persistence]
+enabled = true
+database_url = "env:TEMPEST_DATABASE_URL"
+cluster_id = "cl1"
+```
+
+The ID must match `^[a-z0-9][a-z0-9_-]{0,63}$`; anything else fails startup.
+Every node of one cluster must use the same ID. The default is `default`, which
+also owns every row written before clusters existed, so single-cluster
+deployments need no change. `default` starts without creation only while the
+database holds no other cluster: once one exists, a node whose configuration
+lost its `cluster_id` (for example through a config renderer that drops
+unknown keys) fails startup instead of serving an empty `default` cluster.
+
+Create every other cluster once, from any host with its configuration, before
+starting its nodes:
+
+```bash
+tempest --config config/tempest.toml --create-sql-cluster
+```
+
+The command creates the schema in a new database, initializes the cluster's
+empty state, prints `cluster_id=<id>`, and exits; repeating it is harmless. In
+a new database every cluster can be created this way, with no `default`
+cluster at all. The command never upgrades a database written before clusters
+existed: it fails and asks for an upgraded `default` node to start first.
+Serving startup refuses a cluster that was never created, so a mistyped ID
+fails instead of starting an empty cluster.
+
+Each cluster has its own releases, active release and profile revisions, state
+revision (snapshot reloads), boot sessions, retention, serving mode and
+coordinated-deletion lease, readers, reservations, tombstones, and managed
+names. A node never reads, adopts, or modifies another cluster's rows, and its
+locks target its own rows. On MySQL, a locking range read that finds no row
+can briefly gap-lock the neighbouring index entry, which may belong to another
+cluster; this adds latency at worst, never a shared decision. Identical
+profile, group, and client IP values in different clusters are unrelated.
+Releasing to two clusters means publishing to each. Coordinated deletion is an
+exclusive single serving process **per cluster**: `cl1` may run deletion mode
+while `cl2` runs ordinary mode.
+
+Limits are per cluster: 100 retained release groups and 16 MiB of retained
+manifest JSON, the session load limit (`server.max_boot_sessions`), 4,096
+durable reader registrations, 20,000 managed names, and 100 deletion
+tombstones. Size the database for the sum of all clusters. Nodes export
+`tempest_persistence_cluster_info{cluster_id}`.
+
+Give each cluster its own artifact root. Managed-name ownership and deletion
+fences are per cluster, so clusters sharing one root (for example over NFS)
+could delete bytes that another cluster still serves.
+
+On MySQL, use 8.0.16 or later (or MariaDB 10.6 or later) with the default
+strict SQL mode: every `cluster_id` column carries `CHECK (cluster_id <> '')`,
+which older MySQL servers parse but do not enforce, and MariaDB before 10.6
+cannot apply the migration's schema changes atomically. Before changing the schema,
+startup refuses an older server by its `VERSION()`, or MariaDB with
+`check_constraint_checks` off, so the one-way upgrade never runs on it. Every
+startup then also probes enforcement with an always rolled-back insert.
+
+To retire a cluster, stop and fence every node of that cluster, back up the
+control database, then delete the cluster's rows from every `tempest_*` table
+except the shared `tempest_schema_version` and `tempest_schema_migration`, in
+one transaction (substitute the ID; it is a validated lowercase literal):
+
+```sql
+DELETE FROM tempest_group_readers WHERE cluster_id = 'cl2';
+DELETE FROM tempest_group_deletion_reservations WHERE cluster_id = 'cl2';
+DELETE FROM tempest_group_tombstones WHERE cluster_id = 'cl2';
+DELETE FROM tempest_managed_names WHERE cluster_id = 'cl2';
+DELETE FROM tempest_boot_sessions WHERE cluster_id = 'cl2';
+DELETE FROM tempest_version_groups WHERE cluster_id = 'cl2';
+DELETE FROM tempest_profile_revisions WHERE cluster_id = 'cl2';
+DELETE FROM tempest_reader_capacity WHERE cluster_id = 'cl2';
+DELETE FROM tempest_deletion_safety WHERE cluster_id = 'cl2';
+DELETE FROM tempest_serving_generation WHERE cluster_id = 'cl2';
+DELETE FROM tempest_serving_namespace WHERE cluster_id = 'cl2';
+DELETE FROM tempest_state_revision WHERE cluster_id = 'cl2';
+```
+
+Its artifact root is not touched. Other clusters keep serving. Once no cluster
+remains, `default` again starts without creation. Tempest does not bound the
+number of clusters in one database, so the database must be sized for every
+cluster created and not yet retired.
+
+The schema is shared. Upgrading binaries that change the schema, including the
+first upgrade to cluster support, requires stopping **every** node of **every**
+cluster that shares the database; see [UPGRADING.md](UPGRADING.md). Clusters
+that must upgrade independently should use separate databases instead: one
+`database_url` per cluster gives the same isolation without the shared outage.
+
 ## Capacity and Bandwidth
 
 Before rollout, use the
