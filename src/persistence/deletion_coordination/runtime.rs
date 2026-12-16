@@ -386,10 +386,18 @@ impl PersistenceStore {
         let lease = self.serving.get().unwrap();
         let mut connection = lease.transaction.lock().await;
         let tx = connection.as_mut().unwrap();
-        let isolation = sqlx::query_scalar("SELECT @@transaction_isolation")
+        // MariaDB before 11.1 names the variable only `tx_isolation`, which
+        // MySQL 8 removed. Neither read establishes a consistent snapshot.
+        let isolation = match sqlx::query_scalar("SELECT @@transaction_isolation")
             .fetch_one(tx.executor())
             .await
-            .unwrap();
+        {
+            Ok(isolation) => isolation,
+            Err(_) => sqlx::query_scalar("SELECT @@tx_isolation")
+                .fetch_one(tx.executor())
+                .await
+                .unwrap(),
+        };
         // Deliberately establish the first consistent read only AFTER probes
         // and a peer commit. An earlier snapshot would return a stale value.
         let generation =

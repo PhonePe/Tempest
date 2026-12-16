@@ -170,6 +170,38 @@ jobs:
             target/coverage/coverage-summary.txt
           if-no-files-found: error
 
+  persistence-mariadb:
+    # MariaDB speaks the MySQL protocol but differs in constraint handling,
+    # error numbers, and session variables, so the SQL tests also run against
+    # it, without coverage instrumentation.
+    name: SQL persistence on MariaDB
+    runs-on: ubuntu-latest
+    services:
+      mariadb:
+        image: mariadb:10.6
+        env:
+          MARIADB_DATABASE: tempest
+          MARIADB_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd "healthcheck.sh --connect --innodb_initialized"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Pull requests restore main's caches but never write their own, so
+          # they cannot evict main's entries from the repository cache quota.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          key: mariadb
+      - name: Test SQL persistence on MariaDB
+        env:
+          TEMPEST_TEST_DATABASE_URL: mysql://root:root@127.0.0.1:3306/tempest
+        run: make test-sql
+
   sonar:
     name: SonarQube analysis
     needs: persistence
