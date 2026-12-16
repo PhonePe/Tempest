@@ -52,6 +52,16 @@ fn serving_protocol(protocol: i32, exclusive: bool, cluster_id: &str) -> Result<
     }
 }
 
+/// Rolls `tx` back before reporting `error`. A dropped transaction only queues
+/// its rollback, which the pool flushes later, so a namespace or revision lock
+/// would outlive the refusal and fail another node's `NOWAIT` acquisition.
+async fn roll_back_before(tx: TracedTransaction<'_>, error: TempestError) -> TempestError {
+    if let Err(rollback) = tx.rollback().await {
+        tracing::warn!(%rollback, "rollback after a refused serving admission failed");
+    }
+    error
+}
+
 pub(in crate::persistence) struct ServingLease {
     exclusive: bool,
     generation: i64,
@@ -628,6 +638,95 @@ impl PersistenceStore {
         Ok(())
     }
 
+    /// Locks this cluster's namespace row and validates or records the serving
+    /// mode, in `tx`. The caller commits, or rolls back on error.
+    async fn select_serving_mode(
+        &self,
+        tx: &mut TracedTransaction<'_>,
+        statement: &str,
+        exclusive: bool,
+    ) -> Result<(), TempestError> {
+        let protocol: i32 = sqlx::query_scalar(statement)
+            .fetch_one(tx.executor())
+            .await
+            .map_err(|e| {
+                persistence_error(
+                    &format!(
+                        "acquire serving namespace of cluster {} (another server may own it)",
+                        self.cluster_id
+                    ),
+                    e,
+                )
+            })?;
+        let selected = serving_protocol(protocol, exclusive, self.cluster_id.as_str())?;
+        if !exclusive && protocol == UNSELECTED_PROTOCOL {
+            for table in [
+                "tempest_group_readers",
+                "tempest_group_deletion_reservations",
+                "tempest_group_tombstones",
+            ] {
+                let row = sqlx::query(&self.scoped(&format!(
+                    "SELECT 1 FROM {table} WHERE cluster_id = :cluster LIMIT 1"
+                )))
+                .fetch_optional(tx.executor())
+                .await
+                .map_err(|e| persistence_error("inspect prior deletion state", e))?;
+                if row.is_some() {
+                    return Err(TempestError::Persistence("namespace contains deletion history; coordinated deletion mode is required".into()));
+                }
+            }
+        }
+        if protocol != selected {
+            sqlx::query(&self.scoped_sql(
+                "UPDATE tempest_serving_namespace SET protocol = $1 WHERE cluster_id = :cluster AND id = 1",
+                "UPDATE tempest_serving_namespace SET protocol = ? WHERE cluster_id = :cluster AND id = 1",
+            )).bind(selected).execute(tx.executor()).await.map_err(|e| persistence_error("persist serving mode", e))?;
+        }
+        Ok(())
+    }
+
+    /// Takes the lifetime namespace lock in `tx` and advances the serving
+    /// generation; returns the generation this lease owns.
+    async fn open_exclusive_lease(
+        &self,
+        tx: &mut TracedTransaction<'_>,
+        statement: &str,
+    ) -> Result<i64, TempestError> {
+        let protocol: i32 = sqlx::query_scalar(statement)
+            .fetch_one(tx.executor())
+            .await
+            .map_err(|e| persistence_error("acquire exclusive serving lease", e))?;
+        serving_protocol(protocol, true, self.cluster_id.as_str())?;
+        let mut generation_tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| persistence_error("begin serving generation", e))?;
+        let generation = match self.advance_serving_generation(&mut generation_tx).await {
+            Ok(generation) => generation,
+            Err(error) => return Err(roll_back_before(generation_tx, error).await),
+        };
+        generation_tx
+            .commit()
+            .await
+            .map_err(|e| persistence_error("commit serving generation", e))?;
+        Ok(generation)
+    }
+
+    /// Under the state revision lock in `tx`, completes the ownership index
+    /// and advances this cluster's serving generation.
+    async fn advance_serving_generation(
+        &self,
+        tx: &mut TracedTransaction<'_>,
+    ) -> Result<i64, TempestError> {
+        self.lock_state_revision_unchecked(tx).await?;
+        self.backfill_ownership_index(tx).await?;
+        sqlx::query(&self.scoped("UPDATE tempest_serving_generation SET generation = generation + 1 WHERE cluster_id = :cluster AND id = 1"))
+            .execute(tx.executor()).await.map_err(|e| persistence_error("advance serving generation", e))?;
+        sqlx::query_scalar(&self.scoped("SELECT generation FROM tempest_serving_generation WHERE cluster_id = :cluster AND id = 1 FOR UPDATE"))
+            .fetch_one(tx.executor()).await.map_err(|e| persistence_error("capture serving generation", e))
+    }
+
     /// Whether the deletion-mode lifetime lease was lost. Never performs SQL.
     pub(crate) fn serving_lease_lost(&self) -> bool {
         self.serving
@@ -660,56 +759,61 @@ impl PersistenceStore {
              WHERE cluster_id = :cluster AND id = 1 FOR UPDATE NOWAIT",
         );
         let statement = statement.as_str();
-        let lease = tokio::time::timeout_at(deadline, self.serving.get_or_try_init(|| async {
-            let mut mode_tx = self.pool.begin().await.map_err(|e| persistence_error("begin serving mode", e))?;
-            let protocol: i32 = sqlx::query_scalar(statement).fetch_one(mode_tx.executor()).await
-                .map_err(|e| persistence_error(&format!("acquire serving namespace of cluster {} (another server may own it)", self.cluster_id), e))?;
-            let selected = serving_protocol(protocol, exclusive, self.cluster_id.as_str())?;
-            if !exclusive && protocol == UNSELECTED_PROTOCOL {
-                for table in ["tempest_group_readers", "tempest_group_deletion_reservations", "tempest_group_tombstones"] {
-                    let row = sqlx::query(&self.scoped(&format!("SELECT 1 FROM {table} WHERE cluster_id = :cluster LIMIT 1")))
-                        .fetch_optional(mode_tx.executor()).await.map_err(|e| persistence_error("inspect prior deletion state", e))?;
-                    if row.is_some() {
-                        return Err(TempestError::Persistence("namespace contains deletion history; coordinated deletion mode is required".into()));
-                    }
+        let lease = tokio::time::timeout_at(
+            deadline,
+            self.serving.get_or_try_init(|| async {
+                let mut mode_tx = self
+                    .pool
+                    .begin()
+                    .await
+                    .map_err(|e| persistence_error("begin serving mode", e))?;
+                if let Err(error) = self
+                    .select_serving_mode(&mut mode_tx, statement, exclusive)
+                    .await
+                {
+                    return Err(roll_back_before(mode_tx, error).await);
                 }
-            }
-            if protocol != selected {
-                sqlx::query(&self.scoped_sql(
-                    "UPDATE tempest_serving_namespace SET protocol = $1 WHERE cluster_id = :cluster AND id = 1",
-                    "UPDATE tempest_serving_namespace SET protocol = ? WHERE cluster_id = :cluster AND id = 1",
-                )).bind(selected).execute(mode_tx.executor()).await.map_err(|e| persistence_error("persist serving mode", e))?;
-            }
-            mode_tx.commit().await.map_err(|e| persistence_error("commit serving mode", e))?;
-            if !exclusive {
-                return Ok(ServingLease { exclusive, generation: 0, transaction: Mutex::new(None),
+                mode_tx
+                    .commit()
+                    .await
+                    .map_err(|e| persistence_error("commit serving mode", e))?;
+                if !exclusive {
+                    return Ok(ServingLease {
+                        exclusive,
+                        generation: 0,
+                        transaction: Mutex::new(None),
+                        #[cfg(test)]
+                        probe_count: std::sync::atomic::AtomicUsize::new(0),
+                        #[cfg(test)]
+                        probe_delay_ms: std::sync::atomic::AtomicU64::new(0),
+                        lost: std::sync::atomic::AtomicBool::new(false),
+                    });
+                }
+                let mut tx = self
+                    .pool
+                    .begin()
+                    .await
+                    .map_err(|e| persistence_error("begin serving lease", e))?;
+                let generation = match self.open_exclusive_lease(&mut tx, statement).await {
+                    Ok(generation) => generation,
+                    Err(error) => return Err(roll_back_before(tx, error).await),
+                };
+                Ok(ServingLease {
+                    exclusive,
+                    generation,
+                    transaction: Mutex::new(Some(tx)),
                     #[cfg(test)]
                     probe_count: std::sync::atomic::AtomicUsize::new(0),
                     #[cfg(test)]
                     probe_delay_ms: std::sync::atomic::AtomicU64::new(0),
                     lost: std::sync::atomic::AtomicBool::new(false),
-                });
-            }
-            let mut tx = self.pool.begin().await.map_err(|e| persistence_error("begin serving lease", e))?;
-            let protocol: i32 = sqlx::query_scalar(statement).fetch_one(tx.executor()).await
-                .map_err(|e| persistence_error("acquire exclusive serving lease", e))?;
-            serving_protocol(protocol, true, self.cluster_id.as_str())?;
-            let mut generation_tx = self.pool.begin().await.map_err(|e| persistence_error("begin serving generation", e))?;
-            self.lock_state_revision_unchecked(&mut generation_tx).await?;
-            self.backfill_ownership_index(&mut generation_tx).await?;
-            sqlx::query(&self.scoped("UPDATE tempest_serving_generation SET generation = generation + 1 WHERE cluster_id = :cluster AND id = 1"))
-                .execute(generation_tx.executor()).await.map_err(|e| persistence_error("advance serving generation", e))?;
-            let generation: i64 = sqlx::query_scalar(&self.scoped("SELECT generation FROM tempest_serving_generation WHERE cluster_id = :cluster AND id = 1 FOR UPDATE"))
-                .fetch_one(generation_tx.executor()).await.map_err(|e| persistence_error("capture serving generation", e))?;
-            generation_tx.commit().await.map_err(|e| persistence_error("commit serving generation", e))?;
-            Ok(ServingLease { exclusive, generation, transaction: Mutex::new(Some(tx)),
-                #[cfg(test)]
-                probe_count: std::sync::atomic::AtomicUsize::new(0),
-                #[cfg(test)]
-                probe_delay_ms: std::sync::atomic::AtomicU64::new(0),
-                lost: std::sync::atomic::AtomicBool::new(false),
-            })
-        })).await.map_err(|_| TempestError::PersistenceBusy("serving namespace deadline exceeded".into()))??;
+                })
+            }),
+        )
+        .await
+        .map_err(|_| {
+            TempestError::PersistenceBusy("serving namespace deadline exceeded".into())
+        })??;
         if lease.exclusive != exclusive {
             return Err(TempestError::Persistence(
                 "SQL serving mode cannot change within a process".into(),

@@ -1581,6 +1581,37 @@ async fn serving_namespace_excludes_other_nodes_and_recovers_only_after_owner_st
 }
 
 #[tokio::test]
+async fn refused_serving_admission_releases_the_namespace_lock_before_returning() {
+    with_fixture(|store, peer, _| async move {
+        store.ensure_serving_admission(true).await.unwrap();
+        let owner = store.clone();
+        store.stop_serving_for_test().await;
+        let acquire = owner.scoped(
+            "SELECT protocol FROM tempest_serving_namespace
+             WHERE cluster_id = :cluster AND id = 1 FOR UPDATE NOWAIT",
+        );
+        // The refusal takes the row lock before it rejects the mode. Releasing
+        // it only through a deferred rollback would let the rightful owner's
+        // NOWAIT acquisition fail spuriously right after the refusal returns.
+        let mut connection = owner.pool.acquire().await.unwrap();
+        for attempt in 0..50 {
+            assert!(peer.ensure_serving_admission(false).await.is_err());
+            // One autocommit statement on a held connection, sent before the
+            // refused connection's return-to-pool task could flush a deferred
+            // rollback.
+            let acquired = sqlx::query_scalar::<_, i32>(&acquire)
+                .fetch_one(connection.executor())
+                .await;
+            assert!(
+                acquired.is_ok(),
+                "attempt {attempt}: a refused admission still held the namespace lock: {acquired:?}"
+            );
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn sql_deletion_cas_readers_and_tombstones_are_durable() {
     with_fixture(|store, peer, identity| async move {
         let group = store.load_version_groups().await.unwrap().remove(0).0;

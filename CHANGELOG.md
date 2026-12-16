@@ -115,6 +115,10 @@ All notable changes to Tempest are documented here. The format follows
 
 - Session registration during a release cutover of the requested profile
   returns HTTP 409, as documented, instead of 400 `Invalid boot_profile`.
+- A node refused SQL serving admission, for example in the wrong serving mode,
+  releases the namespace row lock before returning. It previously left the
+  rollback to the connection pool, so the rightful coordinated-deletion owner
+  starting at the same moment could fail its lock acquisition spuriously.
 
 ## [0.1.0] - 2026-11-23
 
