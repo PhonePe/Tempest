@@ -324,6 +324,19 @@ pub(super) fn register(state: &Arc<ServerState>, meter: &Meter) -> Registered {
         s,
         s.start_time.elapsed().as_secs()
     );
+    r.u64(
+        "tempest_persistence_cluster_info",
+        "SQL persistence cluster served by this node, labeled by cluster_id; always 1",
+        false,
+        |s, i| {
+            if let Some(store) = &s.persistence {
+                i.observe(
+                    1,
+                    &[KeyValue::new("cluster_id", store.cluster_id().to_string())],
+                );
+            }
+        },
+    );
     scalar!(
         "tempest_capacity_rejected_total",
         "TFTP requests rejected because the server was at max concurrent transfers",

@@ -236,7 +236,8 @@ while `cl2` runs ordinary mode.
 Limits are per cluster: 100 retained release groups and 16 MiB of retained
 manifest JSON, the session load limit (`server.max_boot_sessions`), 4,096
 durable reader registrations, 20,000 managed names, and 100 deletion
-tombstones. Size the database for the sum of all clusters.
+tombstones. Size the database for the sum of all clusters. Nodes export
+`tempest_persistence_cluster_info{cluster_id}`.
 
 Give each cluster its own artifact root. Managed-name ownership and deletion
 fences are per cluster, so clusters sharing one root (for example over NFS)

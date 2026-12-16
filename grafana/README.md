@@ -61,6 +61,7 @@ GET http://<tempest-host>:8080/metrics
 | `tempest_active_transfers` | gauge | Currently active TFTP and HTTP artifact transfers |
 | `tempest_uptime_seconds` | gauge | Server uptime |
 | `tempest_drain_mode` | gauge | Whether drain mode is active (0/1) |
+| `tempest_persistence_cluster_info{cluster_id}` | gauge | SQL persistence cluster served by this node; always 1, absent without SQL persistence |
 | `tempest_transfers_total{phase}` | counter | Total transfers started, by boot phase |
 | `tempest_transfer_bytes_total{phase}` | counter | Total bytes transferred, by boot phase |
 | `tempest_transfer_failures_total{phase}` | counter | Failed transfers, by boot phase |

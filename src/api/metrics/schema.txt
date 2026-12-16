@@ -29,6 +29,7 @@ tempest_hot_artifact_cache_verified_hits_total counter Managed artifact requests
 tempest_listener_shard_requests_total counter Valid TFTP requests accepted by each SO_REUSEPORT listener shard
 tempest_malformed_packets_total counter Malformed TFTP packets observed before log sampling
 tempest_oack_timeouts_total counter Option handshakes abandoned before ACK(0)
+tempest_persistence_cluster_info gauge SQL persistence cluster served by this node, labeled by cluster_id; always 1
 tempest_quarantined_files gauge Number of files currently quarantined by integrity policy
 tempest_rate_limit_rejected_total counter Requests rejected by the per-IP rate limiter
 tempest_release_control_events_total counter Release cutover, rollback, integrity, and signature events

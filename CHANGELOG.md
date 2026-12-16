@@ -34,7 +34,8 @@ All notable changes to Tempest are documented here. The format follows
   refuses a cluster that does not exist, so a mistyped or dropped ID fails
   instead of starting empty. Creation never upgrades a pre-cluster database;
   in a new database any cluster can be created without `default`. The cluster
-  ID is logged at startup.
+  ID is logged at startup and exported as
+  `tempest_persistence_cluster_info{cluster_id}`.
 - SQL schema version. `tempest_schema_version` records the shared schema
   version. Startup refuses a database migrated by a newer binary, offline
   reader recovery requires the exact version, and every snapshot refresh and
